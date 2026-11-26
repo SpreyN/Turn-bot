@@ -53,8 +53,10 @@ jobs:
           path: state.bin
           key: turn-state-${{ github.run_id }}-${{ github.run_attempt }}
 
+      # Bara om kollen gick som den skulle. Saknas t.ex. en hemlighet startar
+      # inte en ny körning direkt; schemat försöker igen om en timme.
       - name: Starta nästa körning
-        if: ${{ !cancelled() }}
+        if: ${{ success() }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh workflow run poll.yml --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME"
