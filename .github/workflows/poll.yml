@@ -1,0 +1,60 @@
+name: Vems tur
+
+# Kollar PR:erna i det bevakade repot varje minut och säger till i Discord vems
+# tur det är. En körning håller på i knappt sex timmar (GitHubs gräns) och
+# startar sedan nästa själv. Schemat är bara en reserv om kedjan bryts.
+#
+# Allt som pekar ut projektet ligger i hemligheter, loggarna är tysta och
+# läget sparas krypterat i Actions-cachen. Se README.md.
+
+on:
+  schedule:
+    - cron: "17 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: write
+
+# Bara en körning åt gången. En ny körning väntar tills den förra är klar.
+concurrency:
+  group: whose-turn
+  cancel-in-progress: false
+
+jobs:
+  poll:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Hämta förra läget
+        uses: actions/cache/restore@v4
+        with:
+          path: state.bin
+          key: turn-state-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: turn-state-
+
+      - name: Kolla PR:er varje minut
+        env:
+          DISCORD_BOT_TOKEN: ${{ secrets.DISCORD_BOT_TOKEN }}
+          WATCH_REPO_TOKEN: ${{ secrets.WATCH_REPO_TOKEN }}
+          BOT_CONFIG: ${{ secrets.BOT_CONFIG }}
+        run: python bot.py --loop "${{ vars.POLL_INTERVAL || '60' }}" --for "${{ vars.LOOP_SECONDS || '20700' }}"
+
+      - name: Spara läget
+        if: ${{ always() && hashFiles('state.bin') != '' }}
+        uses: actions/cache/save@v4
+        with:
+          path: state.bin
+          key: turn-state-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Starta nästa körning
+        if: ${{ !cancelled() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run poll.yml --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME"

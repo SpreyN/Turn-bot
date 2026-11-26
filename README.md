@@ -1,0 +1,79 @@
+# Vems tur?
+
+En Discord-bot för två personer som jobbar ihop via pull requests på GitHub:
+en **kodare** som öppnar PR:er och en **granskare** som granskar dem. Boten
+taggar den som har turen i hens egen kanal och byter sin profilbild till
+samma bild som den personen.
+
+Boten läser bara PR:erna i det bevakade repot. Den lägger ingen kod eller
+inställning där.
+
+## Så går turen runt
+
+| Händelse i det bevakade repot | Vems tur | Vad boten gör |
+| --- | --- | --- |
+| Ny PR, eller ett utkast markeras "Ready for review" | Granskaren | Taggar granskaren med länk och instruktioner |
+| Granskaren skickar **Request changes** eller kommentarer | Kodaren | Taggar kodaren med sammanfattningen och alla radkommentarer |
+| Kodaren klickar **Re-request review** efter sina fixar | Granskaren | Taggar granskaren igen |
+| Granskaren skickar **Approve** | Kodaren | Säger åt kodaren att merga |
+| PR mergas eller stängs | Granskaren om fler PR:er väntar, annars kodaren | Kort meddelande |
+
+Utkast ignoreras tills de är redo. Kommentarer från PR:ens författare byter
+inte tur. Första kollen skickar inga meddelanden, den lär sig bara läget.
+
+## Så körs den
+
+GitHub Actions (`.github/workflows/poll.yml`) kollar varje minut. En körning
+håller på i knappt sex timmar (GitHubs gräns per jobb) och startar sedan
+nästa själv. Ett schema varje timme startar om kedjan om den skulle brytas.
+
+Det drar runt 43 000 Actions-minuter i månaden, vilket är gratis i publika
+repon. I ett privat repo räcker inte gratisminuterna; ändra då workflowen
+till ett glesare schema.
+
+## Installation
+
+Lägg in tre hemligheter under *Settings > Secrets and variables > Actions >
+New repository secret*:
+
+| Namn | Innehåll |
+| --- | --- |
+| `DISCORD_BOT_TOKEN` | Botens token från Discord Developer Portal |
+| `WATCH_REPO_TOKEN` | En fine-grained GitHub-token med endast **Pull requests: Read-only** på det bevakade repot |
+| `BOT_CONFIG` | JSON med repo, personer och kanaler, se nedan |
+
+```json
+{
+  "watch_repo": "agare/repo",
+  "coder":    {"name": "Namn", "discord_id": "123", "channel_id": "456"},
+  "reviewer": {"name": "Namn", "discord_id": "789", "channel_id": "012"}
+}
+```
+
+Boten behöver *View Channel*, *Send Messages* och *Embed Links* i båda
+kanalerna. Starta sedan med *Actions > Vems tur > Run workflow*.
+
+Valfria Actions-variabler: `POLL_INTERVAL` (sekunder mellan kollar,
+standard 60) och `LOOP_SECONDS` (hur länge en körning håller på, standard
+20700).
+
+## Integritet i ett publikt repo
+
+- **Inga projektuppgifter i koden.** Repo, namn, Discord-id:n och kanaler
+  finns bara i hemligheten `BOT_CONFIG`.
+- **Tysta loggar.** Actions-loggar är publika. Boten skriver aldrig ut namn,
+  PR-nummer, id:n, adresser eller vems tur det är, bara t.ex.
+  "Kollen misslyckades: GitHub svarade 401".
+- **Krypterat läge.** Vad boten redan har sagt sparas i Actions-cachen,
+  krypterat med en nyckel som härleds ur Discord-token.
+- **Minsta rättighet.** GitHub-token kan bara läsa PR:er i ett enda repo.
+
+Det som syns för alla: koden, att repot finns, och när körningarna startar
+och slutar.
+
+## Köra lokalt
+
+```
+python -m unittest discover -s tests -v
+TURN_BOT_DRY_RUN=1 WATCH_REPO_TOKEN=... BOT_CONFIG='{...}' python bot.py   # skickar inget till Discord
+```

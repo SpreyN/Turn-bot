@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+.pytest_cache/
+state.bin
+state.tmp
+.env

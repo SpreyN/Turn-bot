@@ -1,0 +1,536 @@
+"""Turordningsboten: visar i Discord vems tur det är, kodarens eller granskarens.
+
+Boten läser pull requests i ett annat GitHub-repo och lägger ingen kod där.
+Varje koll jämför läget med förra kollen och:
+
+  ny PR / granskning begärd igen   -> granskarens tur: taggas i sin kanal
+  granskaren skickar en granskning -> kodarens tur: taggas i sin kanal med
+                                      granskarens instruktioner
+  PR godkänns                      -> kodarens tur: merga
+  PR stängs                        -> kort meddelande, turen räknas om
+
+Profilbilden byts till den som har turen. Spärras bytet av Discord försöker
+boten igen vid nästa koll.
+
+Allt som pekar ut ett projekt (repo, personer, kanaler) läses från
+hemligheten BOT_CONFIG och skrivs aldrig ut i loggar. Läget mellan kollarna
+sparas krypterat, så det går inte att läsa ens om filen läcker.
+
+Bara Pythons standardbibliotek används.
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import hashlib
+import hmac
+import json
+import os
+import sys
+import time
+import urllib.error
+import urllib.request
+from dataclasses import dataclass
+from pathlib import Path
+
+DISCORD_API = "https://discord.com/api/v10"
+GITHUB_API = "https://api.github.com"
+USER_AGENT = "DiscordBot (turn-bot, 1.0)"
+
+CODER = "coder"
+REVIEWER = "reviewer"
+
+# Faser för en enskild PR.
+DRAFT = "draft"
+WAITING_FOR_REVIEWER = "review"
+WAITING_FOR_CODER = "fix"
+APPROVED = "approved"
+
+EMBED_DESCRIPTION_LIMIT = 4096
+EMBED_TITLE_LIMIT = 256
+
+COLORS = {CODER: 0x3B82F6, REVIEWER: 0xF59E0B, "done": 0x22C55E}
+
+REVIEW_STATES = {"APPROVED", "CHANGES_REQUESTED", "COMMENTED"}
+
+CONFIG_HELP = """BOT_CONFIG ska vara JSON, till exempel:
+{
+  "watch_repo": "agare/repo",
+  "coder":    {"name": "Namn", "discord_id": "123", "channel_id": "456"},
+  "reviewer": {"name": "Namn", "discord_id": "789", "channel_id": "012"}
+}"""
+
+
+@dataclass
+class Person:
+    name: str
+    discord_id: str
+    channel_id: str
+
+
+@dataclass
+class Config:
+    discord_token: str
+    github_token: str
+    watch_repo: str
+    people: dict  # roll -> Person
+    state_file: Path
+    dry_run: bool = False
+
+    @classmethod
+    def from_env(cls, env=None) -> "Config":
+        env = os.environ if env is None else env
+        dry_run = env.get("TURN_BOT_DRY_RUN", "") == "1"
+        missing = [n for n in ("DISCORD_BOT_TOKEN", "WATCH_REPO_TOKEN", "BOT_CONFIG") if not env.get(n)]
+        if missing and not dry_run:
+            raise SystemExit(f"Saknade hemligheter: {', '.join(missing)}. Se README.md.")
+        try:
+            raw = json.loads(env.get("BOT_CONFIG") or "{}")
+            people = {
+                role: Person(str(raw[role]["name"]), str(raw[role]["discord_id"]), str(raw[role]["channel_id"]))
+                for role in (CODER, REVIEWER)
+            }
+            watch_repo = str(raw["watch_repo"])
+        except (ValueError, KeyError, TypeError):
+            raise SystemExit("BOT_CONFIG har fel format.\n" + CONFIG_HELP) from None
+        return cls(
+            discord_token=env.get("DISCORD_BOT_TOKEN", ""),
+            github_token=env.get("WATCH_REPO_TOKEN", ""),
+            watch_repo=watch_repo,
+            people=people,
+            state_file=Path(env.get("STATE_FILE") or "state.bin"),
+            dry_run=dry_run,
+        )
+
+    def name(self, role: str) -> str:
+        return self.people[role].name
+
+    def mention(self, role: str) -> str:
+        return f"<@{self.people[role].discord_id}>"
+
+
+@dataclass
+class Message:
+    role: str
+    content: str
+    embed: dict | None = None
+
+
+# --------------------------------------------------------------------------
+# Meddelanden
+# --------------------------------------------------------------------------
+
+def truncate(text: str, limit: int) -> str:
+    text = (text or "").strip()
+    if len(text) <= limit:
+        return text
+    return text[: limit - 1].rstrip() + "…"
+
+
+def login(obj: dict | None) -> str:
+    return ((obj or {}).get("user") or {}).get("login", "")
+
+
+def how_to_review(cfg: Config) -> str:
+    coder = cfg.name(CODER)
+    return (
+        f"**Så skickar du instruktionerna till {coder}**\n"
+        "1. Öppna PR:en och gå till fliken **Files changed**.\n"
+        "2. Klicka på **+** vid en rad för att kommentera just den raden.\n"
+        "3. Klicka **Review changes** (Submit review) uppe till höger, skriv en "
+        "sammanfattning och välj:\n"
+        "   • **Request changes** om något ska fixas\n"
+        "   • **Approve** om allt ser bra ut\n"
+        "4. Klicka **Submit review**. Sammanfattningen och alla radkommentarer "
+        f"skickas då automatiskt till {coder}, och turen går över dit."
+    )
+
+
+def how_to_hand_back(cfg: Config) -> str:
+    reviewer = cfg.name(REVIEWER)
+    return (
+        "**När du har fixat**\n"
+        f"Pusha ändringarna och klicka på 🔄 **Re-request review** bredvid {reviewer}s "
+        f"namn under *Reviewers* på PR:en. Då går turen tillbaka till {reviewer}."
+    )
+
+
+def review_request_message(cfg: Config, pr: dict, reason: str) -> Message:
+    number, title, url = pr["number"], pr.get("title", ""), pr["html_url"]
+    summary = truncate(pr.get("body") or "", 600)
+    parts = []
+    if summary:
+        parts.append("> " + summary.replace("\n", "\n> "))
+    parts.append(f"[Öppna PR #{number} på GitHub]({url})")
+    parts.append(how_to_review(cfg))
+    embed = {
+        "title": truncate(f"PR #{number}: {title}", EMBED_TITLE_LIMIT),
+        "url": url,
+        "color": COLORS[REVIEWER],
+        "description": truncate("\n\n".join(parts), EMBED_DESCRIPTION_LIMIT),
+        "footer": {"text": f"Av {login(pr) or '?'} · {reason}"},
+    }
+    content = f"🟠 {cfg.mention(REVIEWER)} din tur! PR #{number} väntar på granskning."
+    return Message(REVIEWER, content, embed)
+
+
+def format_review_comments(comments: list[dict]) -> str:
+    lines = []
+    for c in comments:
+        body = (c.get("body") or "").strip()
+        if not body:
+            continue
+        line = c.get("line") or c.get("original_line")
+        where = f"`{c.get('path', '?')}`" + (f" rad {line}" if line else "")
+        if c.get("html_url"):
+            where = f"[{where}]({c['html_url']})"
+        lines.append(f"• {where}: {truncate(body, 500)}")
+    return "\n".join(lines)
+
+
+def review_message(cfg: Config, pr: dict, review: dict, comments: list[dict]) -> Message | None:
+    reviewer_login = login(review)
+    state = (review.get("state") or "").upper()
+    number, title = pr["number"], pr.get("title", "")
+    url = review.get("html_url") or pr["html_url"]
+    body = (review.get("body") or "").strip()
+    inline = format_review_comments(comments)
+    reviewer = cfg.name(REVIEWER)
+
+    if state == "APPROVED":
+        content = f"✅ {cfg.mention(CODER)} PR #{number} är godkänd av {reviewer}. Din tur: merga den!"
+        parts = [f"> {truncate(body, 1500)}"] if body else []
+        parts.append(f"[Öppna PR #{number}]({pr['html_url']})")
+        embed = {
+            "title": truncate(f"Godkänd: PR #{number}: {title}", EMBED_TITLE_LIMIT),
+            "url": pr["html_url"],
+            "color": COLORS["done"],
+            "description": truncate("\n\n".join(parts), EMBED_DESCRIPTION_LIMIT),
+            "footer": {"text": f"Granskad av {reviewer_login}"},
+        }
+        return Message(CODER, content, embed)
+
+    if state not in ("CHANGES_REQUESTED", "COMMENTED"):
+        return None
+    if state == "COMMENTED" and not body and not inline:
+        return None
+
+    hand_back = how_to_hand_back(cfg)
+    heading = "Ändringar begärda" if state == "CHANGES_REQUESTED" else "Kommentarer från granskningen"
+    parts = [f"**{heading}**", body or "_Ingen sammanfattning, se radkommentarerna._"]
+    if inline:
+        parts.append("**Radkommentarer**\n" + inline)
+    parts.append(hand_back)
+    description = "\n\n".join(parts)
+    if len(description) > EMBED_DESCRIPTION_LIMIT:
+        tail = f"\n\n… fler kommentarer finns [på GitHub]({url}).\n\n{hand_back}"
+        description = truncate("\n\n".join(parts[:-1]), EMBED_DESCRIPTION_LIMIT - len(tail)) + tail
+    embed = {
+        "title": truncate(f"PR #{number}: {title}", EMBED_TITLE_LIMIT),
+        "url": url,
+        "color": COLORS[CODER],
+        "description": description,
+        "footer": {"text": f"Granskad av {reviewer_login}"},
+    }
+    content = f"🔵 {cfg.mention(CODER)} din tur! {reviewer} har granskat PR #{number}, här är vad som ska fixas."
+    return Message(CODER, content, embed)
+
+
+def closed_message(cfg: Config, number: int, merged: bool, turn: str) -> Message:
+    verb = "mergad 🎉" if merged else "stängd"
+    if turn == REVIEWER:
+        content = (
+            f"PR #{number} är {verb}. {cfg.mention(REVIEWER)} det finns fler PR:er "
+            f"som väntar på dig: https://github.com/{cfg.watch_repo}/pulls"
+        )
+    else:
+        content = f"PR #{number} är {verb}. {cfg.mention(CODER)} din tur att koda vidare!"
+    return Message(turn, content)
+
+
+# --------------------------------------------------------------------------
+# Läget för PR:er (ren logik, testas utan nätverk)
+# --------------------------------------------------------------------------
+
+def reviewer_reviews(pr: dict, reviews: list[dict]) -> list[dict]:
+    """Inskickade granskningar från någon annan än PR:ens författare."""
+    author = login(pr)
+    return [
+        r for r in reviews
+        if (r.get("state") or "").upper() in REVIEW_STATES and login(r) != author
+    ]
+
+
+def pr_phase(pr: dict, reviews: list[dict]) -> str:
+    if pr.get("draft"):
+        return DRAFT
+    if pr.get("requested_reviewers") or pr.get("requested_teams"):
+        return WAITING_FOR_REVIEWER
+    others = reviewer_reviews(pr, reviews)
+    if not others:
+        return WAITING_FOR_REVIEWER
+    return APPROVED if others[-1]["state"].upper() == "APPROVED" else WAITING_FOR_CODER
+
+
+def whose_turn(phases) -> str:
+    return REVIEWER if any(p == WAITING_FOR_REVIEWER for p in phases) else CODER
+
+
+def poll(cfg: Config, gh, state: dict) -> tuple[list[Message], str, dict]:
+    """Jämför PR:erna nu med förra kollen.
+
+    Returnerar (meddelanden att skicka, vems tur, nytt läge). Första kollen
+    (tomt läge) skickar inga meddelanden, den bara lär sig läget.
+    """
+    first_run = not state.get("initialized")
+    old_prs = state.get("prs", {})
+    new_prs: dict = {}
+    messages: list[Message] = []
+
+    for pr in gh.open_prs():
+        number = pr["number"]
+        reviews = gh.reviews(number)
+        phase = pr_phase(pr, reviews)
+        others = reviewer_reviews(pr, reviews)
+        last_id = max((r["id"] for r in others), default=0)
+        new_prs[str(number)] = {"phase": phase, "last_review_id": last_id}
+        if first_run:
+            continue
+
+        prev = old_prs.get(str(number))
+        seen_id = prev["last_review_id"] if prev else 0
+        fresh = [r for r in others if r["id"] > seen_id]
+
+        # Granskningarna först, så att inget tappas om kodaren hunnit begära
+        # granskning igen innan nästa koll.
+        for review in fresh:
+            msg = review_message(cfg, pr, review, gh.review_comments(number, review["id"]))
+            if msg:
+                messages.append(msg)
+
+        if phase == WAITING_FOR_REVIEWER:
+            prev_phase = prev["phase"] if prev else None
+            if prev_phase is None:
+                messages.append(review_request_message(cfg, pr, "ny PR"))
+            elif prev_phase == DRAFT:
+                messages.append(review_request_message(cfg, pr, "redo för granskning"))
+            elif prev_phase != WAITING_FOR_REVIEWER or fresh:
+                messages.append(review_request_message(cfg, pr, "granskning begärd igen"))
+
+    turn = whose_turn(p["phase"] for p in new_prs.values())
+
+    if not first_run:
+        for number, prev in old_prs.items():
+            if number in new_prs or prev["phase"] == DRAFT:
+                continue
+            merged = bool(gh.pull(int(number)).get("merged"))
+            messages.append(closed_message(cfg, int(number), merged, turn))
+
+    new_state = {"initialized": True, "prs": new_prs, "avatar": state.get("avatar")}
+    return messages, turn, new_state
+
+
+# --------------------------------------------------------------------------
+# Krypterat läge
+# --------------------------------------------------------------------------
+# Läget innehåller PR-nummer och vems tur det är. Det krypteras med en nyckel
+# som härleds ur Discord-token, så den som får tag på filen (t.ex. via en
+# cache) kan inte läsa den. Byts token börjar boten bara om från tomt läge.
+
+def _key(secret: str) -> bytes:
+    return hashlib.sha256(b"turn-bot-state-v1:" + secret.encode()).digest()
+
+
+def _keystream(key: bytes, nonce: bytes, length: int) -> bytes:
+    out = bytearray()
+    counter = 0
+    while len(out) < length:
+        out += hashlib.sha256(key + nonce + counter.to_bytes(8, "big")).digest()
+        counter += 1
+    return bytes(out[:length])
+
+
+def encrypt_state(state: dict, secret: str) -> bytes:
+    key = _key(secret)
+    nonce = os.urandom(16)
+    plain = json.dumps(state, sort_keys=True).encode()
+    cipher = bytes(a ^ b for a, b in zip(plain, _keystream(key, nonce, len(plain))))
+    tag = hmac.new(key, nonce + cipher, hashlib.sha256).digest()
+    return base64.b64encode(nonce + tag + cipher)
+
+
+def decrypt_state(blob: bytes, secret: str) -> dict:
+    try:
+        raw = base64.b64decode(blob, validate=True)
+    except ValueError:
+        return {}
+    if len(raw) < 48:
+        return {}
+    key = _key(secret)
+    nonce, tag, cipher = raw[:16], raw[16:48], raw[48:]
+    if not hmac.compare_digest(tag, hmac.new(key, nonce + cipher, hashlib.sha256).digest()):
+        return {}
+    plain = bytes(a ^ b for a, b in zip(cipher, _keystream(key, nonce, len(cipher))))
+    try:
+        return json.loads(plain)
+    except ValueError:
+        return {}
+
+
+def load_state(cfg: Config) -> dict:
+    try:
+        return decrypt_state(cfg.state_file.read_bytes(), cfg.discord_token)
+    except FileNotFoundError:
+        return {}
+
+
+def save_state(cfg: Config, state: dict) -> None:
+    tmp = cfg.state_file.with_suffix(".tmp")
+    tmp.write_bytes(encrypt_state(state, cfg.discord_token))
+    tmp.replace(cfg.state_file)
+
+
+# --------------------------------------------------------------------------
+# Nätverk
+# --------------------------------------------------------------------------
+
+class HttpError(Exception):
+    """Fel från GitHub eller Discord. Meddelandet innehåller bara statuskoden,
+    aldrig adresser eller svarstext, så att inget avslöjas i publika loggar."""
+
+    def __init__(self, service: str, status: int):
+        super().__init__(f"{service} svarade {status}")
+        self.status = status
+
+
+def http(service: str, method: str, url: str, headers: dict, payload=None, raw=False):
+    data = None
+    headers = {"User-Agent": USER_AGENT, **headers}
+    if payload is not None:
+        data = json.dumps(payload).encode()
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            body = resp.read()
+    except urllib.error.HTTPError as err:
+        raise HttpError(service, err.code) from None
+    except (urllib.error.URLError, TimeoutError, OSError):
+        raise HttpError(service, 0) from None
+    if raw:
+        return body
+    return json.loads(body) if body else None
+
+
+class GitHub:
+    def __init__(self, cfg: Config):
+        self.cfg = cfg
+        self.headers = {
+            "Accept": "application/vnd.github+json",
+            "Authorization": f"Bearer {cfg.github_token}",
+        }
+
+    def _get(self, path: str):
+        return http("GitHub", "GET", f"{GITHUB_API}/repos/{self.cfg.watch_repo}{path}", self.headers)
+
+    def open_prs(self) -> list[dict]:
+        return self._get("/pulls?state=open&per_page=100") or []
+
+    def reviews(self, number: int) -> list[dict]:
+        return self._get(f"/pulls/{number}/reviews?per_page=100") or []
+
+    def review_comments(self, number: int, review_id: int) -> list[dict]:
+        try:
+            return self._get(f"/pulls/{number}/reviews/{review_id}/comments?per_page=100") or []
+        except HttpError:
+            return []
+
+    def pull(self, number: int) -> dict:
+        return self._get(f"/pulls/{number}") or {}
+
+
+class Discord:
+    def __init__(self, cfg: Config):
+        self.cfg = cfg
+        self.headers = {"Authorization": f"Bot {cfg.discord_token}"}
+
+    def send(self, person: Person, content: str, embed: dict | None):
+        payload = {"content": content, "allowed_mentions": {"parse": [], "users": [person.discord_id]}}
+        if embed:
+            payload["embeds"] = [embed]
+        if self.cfg.dry_run:
+            print(f"[dry run] meddelande:\n{json.dumps(payload, ensure_ascii=False, indent=2)}")
+            return
+        http("Discord", "POST", f"{DISCORD_API}/channels/{person.channel_id}/messages", self.headers, payload)
+
+    def set_avatar_like(self, person: Person) -> None:
+        if self.cfg.dry_run:
+            print("[dry run] byter profilbild")
+            return
+        user = http("Discord", "GET", f"{DISCORD_API}/users/{person.discord_id}", self.headers)
+        avatar_hash = user.get("avatar")
+        if avatar_hash:
+            image_url = f"https://cdn.discordapp.com/avatars/{person.discord_id}/{avatar_hash}.png?size=512"
+        else:
+            image_url = f"https://cdn.discordapp.com/embed/avatars/{(int(person.discord_id) >> 22) % 6}.png"
+        image = http("Discord", "GET", image_url, {}, raw=True)
+        data_uri = "data:image/png;base64," + base64.b64encode(image).decode()
+        http("Discord", "PATCH", f"{DISCORD_API}/users/@me", self.headers, {"avatar": data_uri})
+
+
+# --------------------------------------------------------------------------
+# Körning
+# --------------------------------------------------------------------------
+# Loggarna är medvetet tysta: i ett publikt repo kan vem som helst läsa dem.
+# Inga namn, PR-nummer, id:n eller turordning skrivs ut.
+
+def run_once(cfg: Config, gh, discord, state: dict) -> dict:
+    messages, turn, new_state = poll(cfg, gh, state)
+    for msg in messages:
+        discord.send(cfg.people[msg.role], msg.content, msg.embed)
+
+    if new_state.get("avatar") != turn:
+        try:
+            discord.set_avatar_like(cfg.people[turn])
+            new_state["avatar"] = turn
+        except HttpError:
+            # Discord tillåter bara ett par byten per tiotal minuter. Läget
+            # sparas utan bytet, så nästa koll försöker igen.
+            pass
+    return new_state
+
+
+def check(cfg: Config, gh, discord) -> bool:
+    try:
+        save_state(cfg, run_once(cfg, gh, discord, load_state(cfg)))
+        return True
+    except HttpError as err:
+        print(f"Kollen misslyckades: {err}.", file=sys.stderr)
+    except Exception as err:  # noqa: BLE001 - visa aldrig detaljer i publika loggar
+        print(f"Kollen misslyckades: {type(err).__name__}.", file=sys.stderr)
+    return False
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description="Visar i Discord vems tur det är.")
+    parser.add_argument("--loop", type=int, metavar="SEKUNDER",
+                        help="kolla om och om igen med så här många sekunders mellanrum")
+    parser.add_argument("--for", dest="duration", type=int, metavar="SEKUNDER",
+                        help="sluta loopa efter så här många sekunder")
+    args = parser.parse_args(argv)
+
+    cfg = Config.from_env()
+    gh, discord = GitHub(cfg), Discord(cfg)
+    if not args.loop:
+        return 0 if check(cfg, gh, discord) else 1
+
+    end = time.monotonic() + args.duration if args.duration else None
+    while end is None or time.monotonic() < end:
+        check(cfg, gh, discord)
+        time.sleep(args.loop)
+    print("Klart.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
