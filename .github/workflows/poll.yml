@@ -36,8 +36,8 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: state.bin
-          key: turn-state-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: turn-state-
+          key: turn-state-v2-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: turn-state-v2-
 
       - name: Kolla PR:er varje minut
         env:
@@ -51,7 +51,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: state.bin
-          key: turn-state-${{ github.run_id }}-${{ github.run_attempt }}
+          key: turn-state-v2-${{ github.run_id }}-${{ github.run_attempt }}
 
       # Bara om kollen gick som den skulle. Saknas t.ex. en hemlighet startar
       # inte en ny körning direkt; schemat försöker igen om en timme.

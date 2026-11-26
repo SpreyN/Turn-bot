@@ -87,11 +87,24 @@ EMPTY = {"initialized": True, "prs": {}}
 
 
 class PollTests(unittest.TestCase):
-    def test_first_run_learns_without_messages(self):
-        msgs, turn, state = step(FakeGitHub([pr()]), {})
-        self.assertEqual(msgs, [])
+    def test_first_run_summarises_prs_already_waiting(self):
+        msgs, turn, state = step(FakeGitHub([pr(14), pr(13)]), {})
         self.assertEqual(turn, REVIEWER)
         self.assertTrue(state["initialized"])
+        self.assertEqual(len(msgs), 1)
+        self.assertEqual(msgs[0].role, REVIEWER)
+        self.assertIn(f"<@{REVIEWER_ID}>", msgs[0].content)
+        desc = msgs[0].embed["description"]
+        self.assertLess(desc.index("#13"), desc.index("#14"))
+        # Nästa koll: inget nytt, inget dubbelt.
+        msgs, _, _ = step(FakeGitHub([pr(14), pr(13)]), state)
+        self.assertEqual(msgs, [])
+
+    def test_first_run_is_quiet_when_nothing_waits(self):
+        reviews = {1: [review(9, "CHANGES_REQUESTED", "Fixa")]}
+        msgs, turn, _ = step(FakeGitHub([pr()], reviews=reviews), {})
+        self.assertEqual(msgs, [])
+        self.assertEqual(turn, CODER)
 
     def test_new_pr_tags_reviewer_with_instructions(self):
         msgs, turn, _ = step(FakeGitHub([pr()]), EMPTY)

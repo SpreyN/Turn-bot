@@ -19,7 +19,8 @@ inställning där.
 | PR mergas eller stängs | Granskaren om fler PR:er väntar, annars kodaren | Kort meddelande |
 
 Utkast ignoreras tills de är redo. Kommentarer från PR:ens författare byter
-inte tur. Första kollen skickar inga meddelanden, den lär sig bara läget.
+inte tur. Första kollen skickar en sammanfattning till granskaren om det redan
+finns PR:er som väntar, så att inget som öppnades innan boten startade missas.
 
 ## Så körs den
 

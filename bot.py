@@ -236,6 +236,18 @@ def review_message(cfg: Config, pr: dict, review: dict, comments: list[dict]) ->
     return Message(CODER, content, embed)
 
 
+def waiting_summary_message(cfg: Config, prs: list[dict]) -> Message:
+    prs = sorted(prs, key=lambda p: p["number"])
+    lines = [f"• [PR #{p['number']}: {truncate(p.get('title', ''), 120)}]({p['html_url']})" for p in prs]
+    embed = {
+        "title": f"{len(prs)} PR:er väntar på granskning" if len(prs) > 1 else "1 PR väntar på granskning",
+        "color": COLORS[REVIEWER],
+        "description": truncate("\n".join(lines) + "\n\n" + how_to_review(cfg), EMBED_DESCRIPTION_LIMIT),
+    }
+    content = f"🟠 {cfg.mention(REVIEWER)} din tur! Det finns PR:er som väntar på din granskning."
+    return Message(REVIEWER, content, embed)
+
+
 def closed_message(cfg: Config, number: int, merged: bool, turn: str) -> Message:
     verb = "mergad 🎉" if merged else "stängd"
     if turn == REVIEWER:
@@ -280,12 +292,14 @@ def poll(cfg: Config, gh, state: dict) -> tuple[list[Message], str, dict]:
     """Jämför PR:erna nu med förra kollen.
 
     Returnerar (meddelanden att skicka, vems tur, nytt läge). Första kollen
-    (tomt läge) skickar inga meddelanden, den bara lär sig läget.
+    (tomt läge) skickar bara en sammanfattning av PR:er som redan väntar på
+    granskning.
     """
     first_run = not state.get("initialized")
     old_prs = state.get("prs", {})
     new_prs: dict = {}
     messages: list[Message] = []
+    waiting_at_start: list[dict] = []
 
     for pr in gh.open_prs():
         number = pr["number"]
@@ -295,6 +309,8 @@ def poll(cfg: Config, gh, state: dict) -> tuple[list[Message], str, dict]:
         last_id = max((r["id"] for r in others), default=0)
         new_prs[str(number)] = {"phase": phase, "last_review_id": last_id}
         if first_run:
+            if phase == WAITING_FOR_REVIEWER:
+                waiting_at_start.append(pr)
             continue
 
         prev = old_prs.get(str(number))
@@ -318,6 +334,11 @@ def poll(cfg: Config, gh, state: dict) -> tuple[list[Message], str, dict]:
                 messages.append(review_request_message(cfg, pr, "granskning begärd igen"))
 
     turn = whose_turn(p["phase"] for p in new_prs.values())
+
+    # Första kollen: berätta en gång om PR:er som redan väntar, så att inget
+    # som öppnades innan boten startade blir liggande obemärkt.
+    if first_run and waiting_at_start:
+        messages.append(waiting_summary_message(cfg, waiting_at_start))
 
     if not first_run:
         for number, prev in old_prs.items():
