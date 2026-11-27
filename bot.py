@@ -4,6 +4,8 @@ Boten läser pull requests i ett annat GitHub-repo och lägger ingen kod där.
 Varje koll jämför läget med förra kollen och:
 
   ny PR / granskning begärd igen   -> granskarens tur: taggas i sin kanal
+  kodaren kommenterar efter en
+  granskning                       -> granskarens tur igen
   granskaren skickar en granskning -> kodarens tur: taggas i sin kanal med
                                       granskarens instruktioner
   PR godkänns                      -> kodarens tur: merga
@@ -150,8 +152,9 @@ def how_to_hand_back(cfg: Config) -> str:
     reviewer = cfg.name(REVIEWER)
     return (
         "**När du har fixat**\n"
-        f"Pusha ändringarna och klicka på 🔄 **Re-request review** bredvid {reviewer}s "
-        f"namn under *Reviewers* på PR:en. Då går turen tillbaka till {reviewer}."
+        "Pusha ändringarna och skriv en kommentar på PR:en om vad du har fixat "
+        f"(eller klicka på 🔄 **Re-request review** bredvid {reviewer}s namn). "
+        f"Då går turen tillbaka till {reviewer}."
     )
 
 
@@ -273,7 +276,18 @@ def reviewer_reviews(pr: dict, reviews: list[dict]) -> list[dict]:
     ]
 
 
-def pr_phase(pr: dict, reviews: list[dict]) -> str:
+def author_answered_after(pr: dict, reviews: list[dict], comments: list[dict], since: str) -> bool:
+    """Har PR:ens författare skrivit något (kommentar eller egen granskning)
+    efter tidpunkten since? Det räknas som att kodaren lämnar tillbaka turen."""
+    author = login(pr)
+    times = [r.get("submitted_at") or "" for r in reviews if login(r) == author]
+    times += [c.get("created_at") or "" for c in comments if login(c) == author]
+    return any(t > since for t in times)
+
+
+def pr_phase(pr: dict, reviews: list[dict], comments: list[dict] | None = None) -> str:
+    """Fas för en PR. comments är PR:ens vanliga kommentarer; behövs bara
+    när granskaren har begärt ändringar (se author_answered_after)."""
     if pr.get("draft"):
         return DRAFT
     if pr.get("requested_reviewers") or pr.get("requested_teams"):
@@ -281,7 +295,12 @@ def pr_phase(pr: dict, reviews: list[dict]) -> str:
     others = reviewer_reviews(pr, reviews)
     if not others:
         return WAITING_FOR_REVIEWER
-    return APPROVED if others[-1]["state"].upper() == "APPROVED" else WAITING_FOR_CODER
+    last = others[-1]
+    if last["state"].upper() == "APPROVED":
+        return APPROVED
+    if author_answered_after(pr, reviews, comments or [], last.get("submitted_at") or ""):
+        return WAITING_FOR_REVIEWER
+    return WAITING_FOR_CODER
 
 
 def whose_turn(phases) -> str:
@@ -305,6 +324,9 @@ def poll(cfg: Config, gh, state: dict) -> tuple[list[Message], str, dict]:
         number = pr["number"]
         reviews = gh.reviews(number)
         phase = pr_phase(pr, reviews)
+        if phase == WAITING_FOR_CODER:
+            # Har kodaren svarat med en vanlig kommentar? Hämtas bara då.
+            phase = pr_phase(pr, reviews, gh.comments(number))
         others = reviewer_reviews(pr, reviews)
         last_id = max((r["id"] for r in others), default=0)
         new_prs[str(number)] = {"phase": phase, "last_review_id": last_id}
@@ -331,7 +353,8 @@ def poll(cfg: Config, gh, state: dict) -> tuple[list[Message], str, dict]:
             elif prev_phase == DRAFT:
                 messages.append(review_request_message(cfg, pr, "redo för granskning"))
             elif prev_phase != WAITING_FOR_REVIEWER or fresh:
-                messages.append(review_request_message(cfg, pr, "granskning begärd igen"))
+                reason = "kodaren har svarat" if prev_phase == WAITING_FOR_CODER and not pr.get("requested_reviewers") else "granskning begärd igen"
+                messages.append(review_request_message(cfg, pr, reason))
 
     turn = whose_turn(p["phase"] for p in new_prs.values())
 
@@ -465,6 +488,9 @@ class GitHub:
             return self._get(f"/pulls/{number}/reviews/{review_id}/comments?per_page=100") or []
         except HttpError:
             return []
+
+    def comments(self, number: int) -> list[dict]:
+        return self._get(f"/issues/{number}/comments?per_page=100") or []
 
     def pull(self, number: int) -> dict:
         return self._get(f"/pulls/{number}") or {}

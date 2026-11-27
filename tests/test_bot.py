@@ -38,14 +38,15 @@ def pr(number=1, author="kodaren", **extra):
     return base
 
 
-def review(id_, state, body="", who="granskare"):
-    return {"id": id_, "state": state, "body": body, "user": {"login": who},
+def review(id_, state, body="", who="granskare", at="2026-01-01T10:00:00Z"):
+    return {"id": id_, "state": state, "body": body, "user": {"login": who}, "submitted_at": at,
             "html_url": f"https://github.com/o/r/pull/1#pullrequestreview-{id_}"}
 
 
 class FakeGitHub:
-    def __init__(self, prs=(), reviews=None, comments=None, merged=()):
+    def __init__(self, prs=(), reviews=None, comments=None, merged=(), issue_comments=None):
         self.prs = list(prs)
+        self.issue_comment_map = issue_comments or {}
         self.review_map = reviews or {}
         self.comment_map = comments or {}
         self.merged = set(merged)
@@ -58,6 +59,9 @@ class FakeGitHub:
 
     def review_comments(self, number, review_id):
         return self.comment_map.get(review_id, [])
+
+    def comments(self, number):
+        return self.issue_comment_map.get(number, [])
 
     def pull(self, number):
         return {"merged": number in self.merged}
@@ -194,6 +198,54 @@ class PollTests(unittest.TestCase):
         msgs, _, _ = step(gh, state)
         self.assertLessEqual(len(msgs[0].embed["description"]), bot.EMBED_DESCRIPTION_LIMIT)
         self.assertIn("Re-request review", msgs[0].embed["description"])
+
+
+class HandBackTests(unittest.TestCase):
+    """Kodaren lämnar tillbaka turen genom att kommentera efter granskningen."""
+
+    def setUp(self):
+        self.reviewed = {1: [review(9, "CHANGES_REQUESTED", "Fixa", at="2026-01-01T10:00:00Z")]}
+        _, _, self.state = step(FakeGitHub([pr()]), EMPTY)
+        msgs, turn, self.state = step(FakeGitHub([pr()], reviews=self.reviewed), self.state)
+        self.assertEqual(turn, CODER)
+
+    def test_pr_comment_after_review_goes_back_to_reviewer(self):
+        comment = {"user": {"login": "kodaren"}, "created_at": "2026-01-01T11:00:00Z", "body": "Fixat"}
+        msgs, turn, _ = step(FakeGitHub([pr()], reviews=self.reviewed, issue_comments={1: [comment]}), self.state)
+        self.assertEqual(turn, REVIEWER)
+        self.assertEqual([m.role for m in msgs], [REVIEWER])
+        self.assertIn("kodaren har svarat", msgs[0].embed["footer"]["text"])
+
+    def test_inline_reply_after_review_goes_back_to_reviewer(self):
+        reviews = {1: self.reviewed[1] + [review(10, "COMMENTED", "", who="kodaren", at="2026-01-01T11:00:00Z")]}
+        msgs, turn, _ = step(FakeGitHub([pr()], reviews=reviews), self.state)
+        self.assertEqual(turn, REVIEWER)
+        self.assertEqual([m.role for m in msgs], [REVIEWER])
+
+    def test_comment_before_review_does_not_count(self):
+        comment = {"user": {"login": "kodaren"}, "created_at": "2026-01-01T09:00:00Z", "body": "Klar"}
+        msgs, turn, _ = step(FakeGitHub([pr()], reviews=self.reviewed, issue_comments={1: [comment]}), self.state)
+        self.assertEqual(turn, CODER)
+        self.assertEqual(msgs, [])
+
+    def test_reviewers_own_comment_does_not_count(self):
+        comment = {"user": {"login": "granskare"}, "created_at": "2026-01-01T11:00:00Z", "body": "En sak till"}
+        msgs, turn, _ = step(FakeGitHub([pr()], reviews=self.reviewed, issue_comments={1: [comment]}), self.state)
+        self.assertEqual(turn, CODER)
+
+    def test_comment_after_approval_keeps_coders_turn(self):
+        reviews = {1: [review(9, "APPROVED", at="2026-01-01T10:00:00Z")]}
+        comment = {"user": {"login": "kodaren"}, "created_at": "2026-01-01T11:00:00Z", "body": "Tack"}
+        _, turn, _ = step(FakeGitHub([pr()], reviews=reviews, issue_comments={1: [comment]}), self.state)
+        self.assertEqual(turn, CODER)
+
+    def test_new_review_after_answer_goes_to_coder_again(self):
+        comment = {"user": {"login": "kodaren"}, "created_at": "2026-01-01T11:00:00Z", "body": "Fixat"}
+        _, _, state = step(FakeGitHub([pr()], reviews=self.reviewed, issue_comments={1: [comment]}), self.state)
+        reviews = {1: self.reviewed[1] + [review(11, "CHANGES_REQUESTED", "En sak till", at="2026-01-01T12:00:00Z")]}
+        msgs, turn, _ = step(FakeGitHub([pr()], reviews=reviews, issue_comments={1: [comment]}), state)
+        self.assertEqual(turn, CODER)
+        self.assertEqual([m.role for m in msgs], [CODER])
 
 
 class RunOnceTests(unittest.TestCase):
