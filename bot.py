@@ -6,7 +6,8 @@ Varje koll jämför läget med förra kollen och:
   ny PR / granskning begärd igen   -> granskarens tur: taggas i sin kanal
   kodaren kommenterar efter en
   granskning                       -> granskarens tur igen
-  granskaren skickar en granskning -> kodarens tur: taggas i sin kanal med
+  granskaren granskar eller
+  kommenterar                      -> kodarens tur: taggas i sin kanal med
                                       granskarens instruktioner
   PR godkänns                      -> kodarens tur: merga
   PR stängs                        -> kort meddelande, turen räknas om
@@ -239,6 +240,24 @@ def review_message(cfg: Config, pr: dict, review: dict, comments: list[dict]) ->
     return Message(CODER, content, embed)
 
 
+def comment_message(cfg: Config, pr: dict, comment: dict) -> Message:
+    number, title = pr["number"], pr.get("title", "")
+    url = comment.get("html_url") or pr["html_url"]
+    reviewer = cfg.name(REVIEWER)
+    hand_back = how_to_hand_back(cfg)
+    tail = f"\n\n[Öppna kommentaren på GitHub]({url})\n\n{hand_back}"
+    body = truncate(comment.get("body") or "", EMBED_DESCRIPTION_LIMIT - len(tail) - 10)
+    embed = {
+        "title": truncate(f"PR #{number}: {title}", EMBED_TITLE_LIMIT),
+        "url": url,
+        "color": COLORS[CODER],
+        "description": body + tail,
+        "footer": {"text": f"Kommentar av {login(comment)}"},
+    }
+    content = f"🔵 {cfg.mention(CODER)} din tur! {reviewer} har kommenterat PR #{number}."
+    return Message(CODER, content, embed)
+
+
 def waiting_summary_message(cfg: Config, prs: list[dict]) -> Message:
     prs = sorted(prs, key=lambda p: p["number"])
     lines = [f"• [PR #{p['number']}: {truncate(p.get('title', ''), 120)}]({p['html_url']})" for p in prs]
@@ -267,40 +286,60 @@ def closed_message(cfg: Config, number: int, merged: bool, turn: str) -> Message
 # Läget för PR:er (ren logik, testas utan nätverk)
 # --------------------------------------------------------------------------
 
+def is_bot(obj: dict | None) -> bool:
+    user = (obj or {}).get("user") or {}
+    return user.get("type") == "Bot" or user.get("login", "").endswith("[bot]")
+
+
 def reviewer_reviews(pr: dict, reviews: list[dict]) -> list[dict]:
     """Inskickade granskningar från någon annan än PR:ens författare."""
     author = login(pr)
     return [
         r for r in reviews
-        if (r.get("state") or "").upper() in REVIEW_STATES and login(r) != author
+        if (r.get("state") or "").upper() in REVIEW_STATES and login(r) != author and not is_bot(r)
     ]
 
 
-def author_answered_after(pr: dict, reviews: list[dict], comments: list[dict], since: str) -> bool:
-    """Har PR:ens författare skrivit något (kommentar eller egen granskning)
-    efter tidpunkten since? Det räknas som att kodaren lämnar tillbaka turen."""
+def reviewer_comments(pr: dict, comments: list[dict]) -> list[dict]:
+    """Vanliga PR-kommentarer från någon annan än författaren (inte botar)."""
     author = login(pr)
-    times = [r.get("submitted_at") or "" for r in reviews if login(r) == author]
-    times += [c.get("created_at") or "" for c in comments if login(c) == author]
-    return any(t > since for t in times)
+    return [c for c in comments if login(c) and login(c) != author and not is_bot(c) and (c.get("body") or "").strip()]
 
 
-def pr_phase(pr: dict, reviews: list[dict], comments: list[dict] | None = None) -> str:
-    """Fas för en PR. comments är PR:ens vanliga kommentarer; behövs bara
-    när granskaren har begärt ändringar (se author_answered_after)."""
+def pr_phase(pr: dict, reviews: list[dict], comments: list[dict] | None = None,
+             requested_at: list[str] | None = None) -> str:
+    """Vems tur det är i en PR, utifrån vem som skrev senast.
+
+    - Granskaren skriver (granskning eller kommentar) -> kodarens tur.
+    - Kodaren skriver efter det, eller begär granskning igen -> granskarens tur.
+    - Granskarens senaste granskning är Approve -> kodaren ska merga, och
+      kommentarer efteråt ändrar inget (om inte granskning begärs igen).
+
+    requested_at: tidpunkter då granskning begärdes (från PR:ens tidslinje).
+    """
     if pr.get("draft"):
         return DRAFT
-    if pr.get("requested_reviewers") or pr.get("requested_teams"):
+    comments = comments or []
+    requested_at = requested_at or []
+    author = login(pr)
+
+    reviewer_times = [r.get("submitted_at") or "" for r in reviewer_reviews(pr, reviews)]
+    reviewer_times += [c.get("created_at") or "" for c in reviewer_comments(pr, comments)]
+    if not reviewer_times:
         return WAITING_FOR_REVIEWER
+    last_reviewer = max(reviewer_times)
+
+    author_times = [r.get("submitted_at") or "" for r in reviews if login(r) == author]
+    author_times += [c.get("created_at") or "" for c in comments if login(c) == author]
+    last_request = max(requested_at, default="")
+    last_author = max(author_times + [last_request], default="")
+
     others = reviewer_reviews(pr, reviews)
-    if not others:
-        return WAITING_FOR_REVIEWER
-    last = others[-1]
-    if last["state"].upper() == "APPROVED":
-        return APPROVED
-    if author_answered_after(pr, reviews, comments or [], last.get("submitted_at") or ""):
-        return WAITING_FOR_REVIEWER
-    return WAITING_FOR_CODER
+    if others and others[-1]["state"].upper() == "APPROVED":
+        approved_at = others[-1].get("submitted_at") or ""
+        if last_request <= approved_at:
+            return APPROVED
+    return WAITING_FOR_REVIEWER if last_author > last_reviewer else WAITING_FOR_CODER
 
 
 def whose_turn(phases) -> str:
@@ -323,13 +362,13 @@ def poll(cfg: Config, gh, state: dict) -> tuple[list[Message], str, dict]:
     for pr in gh.open_prs():
         number = pr["number"]
         reviews = gh.reviews(number)
-        phase = pr_phase(pr, reviews)
-        if phase == WAITING_FOR_CODER:
-            # Har kodaren svarat med en vanlig kommentar? Hämtas bara då.
-            phase = pr_phase(pr, reviews, gh.comments(number))
+        comments = gh.comments(number)
+        phase = pr_phase(pr, reviews, comments, gh.review_requests(number))
         others = reviewer_reviews(pr, reviews)
         last_id = max((r["id"] for r in others), default=0)
-        new_prs[str(number)] = {"phase": phase, "last_review_id": last_id}
+        their_comments = reviewer_comments(pr, comments)
+        last_comment_id = max((c["id"] for c in their_comments), default=0)
+        new_prs[str(number)] = {"phase": phase, "last_review_id": last_id, "last_comment_id": last_comment_id}
         if first_run:
             if phase == WAITING_FOR_REVIEWER:
                 waiting_at_start.append(pr)
@@ -338,13 +377,28 @@ def poll(cfg: Config, gh, state: dict) -> tuple[list[Message], str, dict]:
         prev = old_prs.get(str(number))
         seen_id = prev["last_review_id"] if prev else 0
         fresh = [r for r in others if r["id"] > seen_id]
+        if not prev:
+            seen_comment = 0
+        elif "last_comment_id" in prev:
+            seen_comment = prev["last_comment_id"]
+        else:
+            # Läge sparat innan kommentarer räknades: räkna bara kommentarer
+            # som kom efter kodarens senaste inlägg, så att gamla inte skickas.
+            author = login(pr)
+            author_last = max([r.get("submitted_at") or "" for r in reviews if login(r) == author]
+                              + [c.get("created_at") or "" for c in comments if login(c) == author], default="")
+            seen_comment = max((c["id"] for c in their_comments if (c.get("created_at") or "") <= author_last), default=0)
+        fresh_comments = [c for c in their_comments if c["id"] > seen_comment]
 
-        # Granskningarna först, så att inget tappas om kodaren hunnit begära
-        # granskning igen innan nästa koll.
+        # Granskarens inlägg först, så att inget tappas om kodaren hunnit
+        # svara innan nästa koll.
         for review in fresh:
             msg = review_message(cfg, pr, review, gh.review_comments(number, review["id"]))
             if msg:
                 messages.append(msg)
+        for comment in fresh_comments:
+            messages.append(comment_message(cfg, pr, comment))
+        fresh = fresh or fresh_comments
 
         if phase == WAITING_FOR_REVIEWER:
             prev_phase = prev["phase"] if prev else None
@@ -353,7 +407,7 @@ def poll(cfg: Config, gh, state: dict) -> tuple[list[Message], str, dict]:
             elif prev_phase == DRAFT:
                 messages.append(review_request_message(cfg, pr, "redo för granskning"))
             elif prev_phase != WAITING_FOR_REVIEWER or fresh:
-                reason = "kodaren har svarat" if prev_phase == WAITING_FOR_CODER and not pr.get("requested_reviewers") else "granskning begärd igen"
+                reason = "redo för ny granskning"
                 messages.append(review_request_message(cfg, pr, reason))
 
     turn = whose_turn(p["phase"] for p in new_prs.values())
@@ -477,11 +531,21 @@ class GitHub:
     def _get(self, path: str):
         return http("GitHub", "GET", f"{GITHUB_API}/repos/{self.cfg.watch_repo}{path}", self.headers)
 
+    def _get_all(self, path: str, max_pages: int = 10) -> list[dict]:
+        sep = "&" if "?" in path else "?"
+        items: list[dict] = []
+        for page in range(1, max_pages + 1):
+            batch = self._get(f"{path}{sep}per_page=100&page={page}") or []
+            items += batch
+            if len(batch) < 100:
+                break
+        return items
+
     def open_prs(self) -> list[dict]:
         return self._get("/pulls?state=open&per_page=100") or []
 
     def reviews(self, number: int) -> list[dict]:
-        return self._get(f"/pulls/{number}/reviews?per_page=100") or []
+        return self._get_all(f"/pulls/{number}/reviews")
 
     def review_comments(self, number: int, review_id: int) -> list[dict]:
         try:
@@ -490,7 +554,12 @@ class GitHub:
             return []
 
     def comments(self, number: int) -> list[dict]:
-        return self._get(f"/issues/{number}/comments?per_page=100") or []
+        return self._get_all(f"/issues/{number}/comments")
+
+    def review_requests(self, number: int) -> list[str]:
+        """Tidpunkter då granskning begärdes, från PR:ens tidslinje."""
+        events = self._get_all(f"/issues/{number}/timeline")
+        return [e.get("created_at") or "" for e in events if e.get("event") == "review_requested"]
 
     def pull(self, number: int) -> dict:
         return self._get(f"/pulls/{number}") or {}

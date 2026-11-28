@@ -13,7 +13,7 @@ inställning där.
 | Händelse i det bevakade repot | Vems tur | Vad boten gör |
 | --- | --- | --- |
 | Ny PR, eller ett utkast markeras "Ready for review" | Granskaren | Taggar granskaren med länk och instruktioner |
-| Granskaren skickar **Request changes** eller kommentarer | Kodaren | Taggar kodaren med sammanfattningen och alla radkommentarer |
+| Granskaren skickar en granskning eller skriver en kommentar på PR:en | Kodaren | Taggar kodaren med granskningen eller kommentaren |
 | Kodaren kommenterar på PR:en (eller klickar **Re-request review**) efter sina fixar | Granskaren | Taggar granskaren igen |
 | Granskaren skickar **Approve** | Kodaren | Säger åt kodaren att merga |
 | PR mergas eller stängs | Granskaren om fler PR:er väntar, annars kodaren | Kort meddelande |
