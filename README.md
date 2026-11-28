@@ -18,8 +18,9 @@ inställning där.
 | Granskaren skickar **Approve** | Kodaren | Säger åt kodaren att merga |
 | PR mergas eller stängs | Granskaren om fler PR:er väntar, annars kodaren | Kort meddelande |
 
-Utkast ignoreras tills de är redo. Kommentarer från PR:ens författare byter
-inte tur. Första kollen skickar en sammanfattning till granskaren om det redan
+Utkast ignoreras tills de är redo. Det är alltid senaste inlägget som avgör:
+skrev granskaren sist är det kodarens tur, och tvärtom. Efter en Approve
+ändrar kommentarer ingenting. Kommentarer från botar räknas inte. Första kollen skickar en sammanfattning till granskaren om det redan
 finns PR:er som väntar, så att inget som öppnades innan boten startade missas.
 
 ## Så körs den
