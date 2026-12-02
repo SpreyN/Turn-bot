@@ -44,8 +44,10 @@ def review(id_, state, body="", who="granskare", at="2026-01-01T10:00:00Z"):
 
 
 class FakeGitHub:
-    def __init__(self, prs=(), reviews=None, comments=None, merged=(), issue_comments=None, requests=None):
+    def __init__(self, prs=(), reviews=None, comments=None, merged=(), issue_comments=None, requests=None,
+                 commits=None):
         self.prs = list(prs)
+        self.commit_map = commits or {}
         self.request_map = requests or {}
         self.issue_comment_map = issue_comments or {}
         self.review_map = reviews or {}
@@ -63,6 +65,9 @@ class FakeGitHub:
 
     def review_requests(self, number):
         return self.request_map.get(number, [])
+
+    def commits(self, number):
+        return self.commit_map.get(number, [])
 
     def comments(self, number):
         return self.issue_comment_map.get(number, [])
@@ -86,9 +91,17 @@ class FakeDiscord:
         self.avatars.append(person.discord_id)
 
 
-def step(gh, state):
+def step(gh, state, now="2026-01-01T12:00:00Z"):
     """En körning av poll; returnerar (meddelanden, tur, nytt läge)."""
-    return poll(CFG, gh, state)
+    return poll(CFG, gh, state, now)
+
+
+def commit(sha, message):
+    return {"sha": sha, "commit": {"message": message}, "html_url": f"https://github.com/o/r/commit/{sha}"}
+
+
+def at(sha):
+    return {"head": {"sha": sha}}
 
 
 EMPTY = {"initialized": True, "prs": {}}
@@ -303,6 +316,71 @@ class ReviewerCommentTests(unittest.TestCase):
 
 
 class RunOnceTests(unittest.TestCase):
+    def test_new_commit_tags_reviewer_even_without_review_on_github(self):
+        # Granskningen skedde utanför GitHub: inget att se där, bara ett nytt commit.
+        _, _, state = step(FakeGitHub([pr(**at("aaa1111"))]), EMPTY)
+        gh = FakeGitHub([pr(**at("bbb2222"))],
+                        commits={1: [commit("aaa1111", "Första"), commit("bbb2222", "Fixa det Josh sa\n\ndetaljer")]})
+        msgs, turn, state = step(gh, state)
+        self.assertEqual(turn, REVIEWER)
+        self.assertEqual(len(msgs), 1)
+        self.assertEqual(msgs[0].role, REVIEWER)
+        self.assertIn(f"<@{REVIEWER_ID}>", msgs[0].content)
+        self.assertIn("nytt commit", msgs[0].content)
+        desc = msgs[0].embed["description"]
+        self.assertIn("Fixa det Josh sa", desc)
+        self.assertNotIn("detaljer", desc)
+        self.assertNotIn("Första", desc)
+        self.assertIn("/files/aaa1111..bbb2222", desc)
+        # Samma commit nästa koll: inget dubbelt.
+        msgs, _, _ = step(gh, state, now="2026-01-01T12:01:00Z")
+        self.assertEqual(msgs, [])
+
+    def test_new_commit_after_review_gives_reviewer_the_turn(self):
+        reviews = {1: [review(9, "CHANGES_REQUESTED", "Fixa")]}
+        _, turn, state = step(FakeGitHub([pr(**at("aaa1111"))], reviews=reviews),
+                              {"initialized": True, "prs": {"1": {"phase": "fix", "last_review_id": 9,
+                                                                  "last_comment_id": 0, "head_sha": "aaa1111"}}})
+        self.assertEqual(turn, CODER)
+        gh = FakeGitHub([pr(**at("ccc3333"))], reviews=reviews,
+                        commits={1: [commit("aaa1111", "a"), commit("bbb2222", "b"), commit("ccc3333", "c")]})
+        msgs, turn, state = step(gh, state)
+        self.assertEqual(turn, REVIEWER)
+        self.assertEqual([m.role for m in msgs], [REVIEWER])
+        self.assertIn("2 nya commits", msgs[0].content)
+        # Turen ligger kvar hos granskaren tills hen svarar.
+        _, turn, _ = step(gh, state, now="2026-01-01T12:05:00Z")
+        self.assertEqual(turn, REVIEWER)
+
+    def test_new_commit_after_approval_asks_for_new_review(self):
+        reviews = {1: [review(9, "APPROVED")]}
+        _, turn, state = step(FakeGitHub([pr(**at("aaa1111"))], reviews=reviews), EMPTY)
+        self.assertEqual(turn, CODER)
+        msgs, turn, _ = step(FakeGitHub([pr(**at("bbb2222"))], reviews=reviews), state)
+        self.assertEqual(turn, REVIEWER)
+        self.assertEqual([m.role for m in msgs], [REVIEWER])
+
+    def test_force_push_shows_latest_commit(self):
+        _, _, state = step(FakeGitHub([pr(**at("aaa1111"))]), EMPTY)
+        gh = FakeGitHub([pr(**at("ddd4444"))], commits={1: [commit("xxx0000", "x"), commit("ddd4444", "Omskrivet")]})
+        msgs, _, _ = step(gh, state)
+        desc = msgs[0].embed["description"]
+        self.assertIn("Omskrivet", desc)
+        self.assertNotIn("`xxx0000`", desc)
+
+    def test_state_without_head_sha_does_not_announce_commit(self):
+        # Läge sparat innan commits räknades: första kollen sparar bara commit.
+        old = {"initialized": True, "prs": {"1": {"phase": "review", "last_review_id": 0, "last_comment_id": 0}}}
+        msgs, _, state = step(FakeGitHub([pr(**at("aaa1111"))]), old)
+        self.assertEqual(msgs, [])
+        self.assertEqual(state["prs"]["1"]["head_sha"], "aaa1111")
+
+    def test_commit_on_draft_is_quiet(self):
+        _, _, state = step(FakeGitHub([pr(draft=True, **at("aaa1111"))]), EMPTY)
+        msgs, turn, _ = step(FakeGitHub([pr(draft=True, **at("bbb2222"))]), state)
+        self.assertEqual(msgs, [])
+        self.assertEqual(turn, CODER)
+
     def test_sends_to_right_channel_and_mentions_only_that_person(self):
         discord = FakeDiscord()
         state = run_once(CFG, FakeGitHub([pr()]), discord, EMPTY)
