@@ -6,6 +6,8 @@ Varje koll jämför läget med förra kollen och:
   ny PR / granskning begärd igen   -> granskarens tur: taggas i sin kanal
   kodaren kommenterar efter en
   granskning                       -> granskarens tur igen
+  nytt commit pushas i PR:en       -> granskarens tur igen: taggas i sin
+                                      kanal med de nya commitsen
   granskaren granskar eller
   kommenterar                      -> kodarens tur: taggas i sin kanal med
                                       granskarens instruktioner
@@ -270,6 +272,42 @@ def waiting_summary_message(cfg: Config, prs: list[dict]) -> Message:
     return Message(REVIEWER, content, embed)
 
 
+def pushed_message(cfg: Config, pr: dict, old_sha: str, commits: list[dict]) -> Message:
+    """Kodaren har pushat nya commits: granskaren ska titta igen."""
+    number, title, url = pr["number"], pr.get("title", ""), pr["html_url"]
+    new_sha = (pr.get("head") or {}).get("sha") or ""
+    shas = [c.get("sha") for c in commits]
+    # Commits efter det som granskades sist. Finns det gamla inte kvar
+    # (t.ex. efter force push) visas bara det senaste.
+    fresh = commits[shas.index(old_sha) + 1:] if old_sha in shas else commits[-1:]
+    lines = []
+    for c in fresh[-10:]:
+        first_line = ((c.get("commit") or {}).get("message") or "").strip().split("\n")[0]
+        sha = (c.get("sha") or "")[:7]
+        link = f"[`{sha}`]({c['html_url']})" if c.get("html_url") else f"`{sha}`"
+        lines.append(f"• {link} {truncate(first_line, 200)}")
+    if len(fresh) > 10:
+        lines.insert(0, f"… och {len(fresh) - 10} äldre")
+    n = len(fresh) or 1
+    parts = [f"**{'Nytt commit' if n == 1 else f'{n} nya commits'}**"]
+    if lines:
+        parts.append("\n".join(lines))
+    diff_url = f"{url}/files/{old_sha}..{new_sha}" if old_sha and new_sha else f"{url}/files"
+    parts.append(f"[Se bara det som ändrats sedan sist]({diff_url}) · [Öppna PR #{number}]({url})")
+    parts.append(how_to_review(cfg))
+    embed = {
+        "title": truncate(f"PR #{number}: {title}", EMBED_TITLE_LIMIT),
+        "url": url,
+        "color": COLORS[REVIEWER],
+        "description": truncate("\n\n".join(parts), EMBED_DESCRIPTION_LIMIT),
+        "footer": {"text": f"Pushat av {login(pr) or '?'} · nytt commit"},
+    }
+    what = "ett nytt commit" if n == 1 else f"{n} nya commits"
+    content = (f"🟠 {cfg.mention(REVIEWER)} din tur! {cfg.name(CODER)} har pushat {what} "
+               f"i PR #{number}, granska igen.")
+    return Message(REVIEWER, content, embed)
+
+
 def closed_message(cfg: Config, number: int, merged: bool, turn: str) -> Message:
     verb = "mergad 🎉" if merged else "stängd"
     if turn == REVIEWER:
@@ -307,15 +345,18 @@ def reviewer_comments(pr: dict, comments: list[dict]) -> list[dict]:
 
 
 def pr_phase(pr: dict, reviews: list[dict], comments: list[dict] | None = None,
-             requested_at: list[str] | None = None) -> str:
+             requested_at: list[str] | None = None, pushed_at: str = "") -> str:
     """Vems tur det är i en PR, utifrån vem som skrev senast.
 
     - Granskaren skriver (granskning eller kommentar) -> kodarens tur.
-    - Kodaren skriver efter det, eller begär granskning igen -> granskarens tur.
+    - Kodaren skriver efter det, begär granskning igen eller pushar ett nytt
+      commit -> granskarens tur.
     - Granskarens senaste granskning är Approve -> kodaren ska merga, och
       kommentarer efteråt ändrar inget (om inte granskning begärs igen).
 
     requested_at: tidpunkter då granskning begärdes (från PR:ens tidslinje).
+    pushed_at: när boten senast såg ett nytt commit i PR:en. Räknas som att
+    kodaren begärt granskning igen, även efter en Approve.
     """
     if pr.get("draft"):
         return DRAFT
@@ -331,7 +372,7 @@ def pr_phase(pr: dict, reviews: list[dict], comments: list[dict] | None = None,
 
     author_times = [r.get("submitted_at") or "" for r in reviews if login(r) == author]
     author_times += [c.get("created_at") or "" for c in comments if login(c) == author]
-    last_request = max(requested_at, default="")
+    last_request = max(requested_at + [pushed_at], default="")
     last_author = max(author_times + [last_request], default="")
 
     others = reviewer_reviews(pr, reviews)
@@ -346,13 +387,18 @@ def whose_turn(phases) -> str:
     return REVIEWER if any(p == WAITING_FOR_REVIEWER for p in phases) else CODER
 
 
-def poll(cfg: Config, gh, state: dict) -> tuple[list[Message], str, dict]:
+def utc_now() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def poll(cfg: Config, gh, state: dict, now: str | None = None) -> tuple[list[Message], str, dict]:
     """Jämför PR:erna nu med förra kollen.
 
     Returnerar (meddelanden att skicka, vems tur, nytt läge). Första kollen
     (tomt läge) skickar bara en sammanfattning av PR:er som redan väntar på
     granskning.
     """
+    now = now or utc_now()
     first_run = not state.get("initialized")
     old_prs = state.get("prs", {})
     new_prs: dict = {}
@@ -361,20 +407,30 @@ def poll(cfg: Config, gh, state: dict) -> tuple[list[Message], str, dict]:
 
     for pr in gh.open_prs():
         number = pr["number"]
+        prev = old_prs.get(str(number))
         reviews = gh.reviews(number)
         comments = gh.comments(number)
-        phase = pr_phase(pr, reviews, comments, gh.review_requests(number))
+
+        # Nytt commit = PR:ens senaste commit (head) har bytts sedan förra
+        # kollen. Tidpunkten sparas så att turen går till granskaren även om
+        # granskningen skedde utanför GitHub.
+        head_sha = (pr.get("head") or {}).get("sha") or ""
+        old_sha = (prev or {}).get("head_sha") or ""
+        pushed = bool(not first_run and old_sha and head_sha and head_sha != old_sha)
+        pushed_at = now if pushed else (prev or {}).get("pushed_at") or ""
+
+        phase = pr_phase(pr, reviews, comments, gh.review_requests(number), pushed_at)
         others = reviewer_reviews(pr, reviews)
         last_id = max((r["id"] for r in others), default=0)
         their_comments = reviewer_comments(pr, comments)
         last_comment_id = max((c["id"] for c in their_comments), default=0)
-        new_prs[str(number)] = {"phase": phase, "last_review_id": last_id, "last_comment_id": last_comment_id}
+        new_prs[str(number)] = {"phase": phase, "last_review_id": last_id, "last_comment_id": last_comment_id,
+                                "head_sha": head_sha, "pushed_at": pushed_at}
         if first_run:
             if phase == WAITING_FOR_REVIEWER:
                 waiting_at_start.append(pr)
             continue
 
-        prev = old_prs.get(str(number))
         seen_id = prev["last_review_id"] if prev else 0
         fresh = [r for r in others if r["id"] > seen_id]
         if not prev:
@@ -406,6 +462,8 @@ def poll(cfg: Config, gh, state: dict) -> tuple[list[Message], str, dict]:
                 messages.append(review_request_message(cfg, pr, "ny PR"))
             elif prev_phase == DRAFT:
                 messages.append(review_request_message(cfg, pr, "redo för granskning"))
+            elif pushed:
+                messages.append(pushed_message(cfg, pr, old_sha, gh.commits(number)))
             elif prev_phase != WAITING_FOR_REVIEWER or fresh:
                 reason = "redo för ny granskning"
                 messages.append(review_request_message(cfg, pr, reason))
@@ -555,6 +613,13 @@ class GitHub:
 
     def comments(self, number: int) -> list[dict]:
         return self._get_all(f"/issues/{number}/comments")
+
+    def commits(self, number: int) -> list[dict]:
+        """PR:ens commits, äldst först."""
+        try:
+            return self._get_all(f"/pulls/{number}/commits", max_pages=3)
+        except HttpError:
+            return []
 
     def review_requests(self, number: int) -> list[str]:
         """Tidpunkter då granskning begärdes, från PR:ens tidslinje."""

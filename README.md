@@ -15,12 +15,14 @@ inställning där.
 | Ny PR, eller ett utkast markeras "Ready for review" | Granskaren | Taggar granskaren med länk och instruktioner |
 | Granskaren skickar en granskning eller skriver en kommentar på PR:en | Kodaren | Taggar kodaren med granskningen eller kommentaren |
 | Kodaren kommenterar på PR:en (eller klickar **Re-request review**) efter sina fixar | Granskaren | Taggar granskaren igen |
+| Kodaren pushar ett nytt commit till en öppen PR | Granskaren | Taggar granskaren med de nya commitsen och en länk till bara det som ändrats |
 | Granskaren skickar **Approve** | Kodaren | Säger åt kodaren att merga |
 | PR mergas eller stängs | Granskaren om fler PR:er väntar, annars kodaren | Kort meddelande |
 
 Utkast ignoreras tills de är redo. Det är alltid senaste inlägget som avgör:
 skrev granskaren sist är det kodarens tur, och tvärtom. Efter en Approve
-ändrar kommentarer ingenting. Kommentarer från botar räknas inte. Första kollen skickar en sammanfattning till granskaren om det redan
+ändrar kommentarer ingenting, men ett nytt commit ger granskaren turen igen. Ett nytt
+commit räknas även när granskningen gjordes utanför GitHub. Kommentarer från botar räknas inte. Första kollen skickar en sammanfattning till granskaren om det redan
 finns PR:er som väntar, så att inget som öppnades innan boten startade missas.
 
 ## Så körs den
