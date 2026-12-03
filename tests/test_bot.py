@@ -45,8 +45,9 @@ def review(id_, state, body="", who="granskare", at="2026-01-01T10:00:00Z"):
 
 class FakeGitHub:
     def __init__(self, prs=(), reviews=None, comments=None, merged=(), issue_comments=None, requests=None,
-                 commits=None, closed=()):
+                 commits=None, closed=(), inline=None):
         self.prs = list(prs)
+        self.inline_map = inline or {}
         self.closed = list(closed)
         self.commit_map = commits or {}
         self.request_map = requests or {}
@@ -66,6 +67,9 @@ class FakeGitHub:
 
     def review_comments(self, number, review_id):
         return self.comment_map.get(review_id, [])
+
+    def pr_review_comments(self, number):
+        return self.inline_map.get(number, [])
 
     def review_requests(self, number):
         return self.request_map.get(number, [])
@@ -386,6 +390,48 @@ class ClosedPrTests(unittest.TestCase):
         gh.reviews = lambda n: self.fail("hämtade igen")
         poll(CFG, gh, state, now=NOW)
 
+    def inline(self, id_, who, at, body, review_id):
+        return {"id": id_, "user": {"login": who}, "created_at": at, "body": body, "path": "a.py", "line": 3,
+                "pull_request_review_id": review_id,
+                "html_url": f"https://github.com/o/r/pull/16#discussion_r{id_}"}
+
+    def test_reply_in_old_inline_thread_on_merged_pr_tags_other(self):
+        # Tråd från före merge, sedan ett nytt svar i den efter merge utan
+        # att någon ny granskning syns.
+        thread = [self.inline(50, "granskare", "2026-03-01T09:00:00Z", "Varför?", 7),
+                  self.inline(51, "kodaren", "2026-03-01T09:30:00Z", "Därför", 8)]
+        gh = FakeGitHub(closed=[merged_pr()], inline={16: thread})
+        msgs, _, state = poll(CFG, gh, self.base_state(), now=NOW)
+        self.assertEqual(msgs, [])
+        gh.closed = [merged_pr(updated="2026-03-01T12:05:00Z")]
+        gh.inline_map = {16: thread + [self.inline(52, "granskare", "2026-03-01T12:04:00Z", "Fixa ändå", 900)]}
+        msgs, turn, state = poll(CFG, gh, state, now="2026-03-01T12:06:00Z")
+        self.assertEqual([m.role for m in msgs], [CODER])
+        self.assertIn("Fixa ändå", msgs[0].embed["description"])
+        self.assertIn("a.py", msgs[0].embed["description"])
+        self.assertEqual(turn, CODER)
+        # Samma svar skickas inte igen.
+        gh.closed = [merged_pr(updated="2026-03-01T12:07:00Z")]
+        msgs, _, _ = poll(CFG, gh, state, now="2026-03-01T12:08:00Z")
+        self.assertEqual(msgs, [])
+
+    def test_inline_comment_in_new_review_is_sent_once(self):
+        c = self.inline(53, "granskare", "2026-03-01T11:30:00Z", "Bara en gång", 9)
+        r = review(9, "COMMENTED", "", at="2026-03-01T11:30:00Z")
+        gh = FakeGitHub(closed=[merged_pr()], reviews={16: [r]}, comments={9: [c]}, inline={16: [c]})
+        msgs, _, _ = poll(CFG, gh, self.base_state(), now=NOW)
+        self.assertEqual(len(msgs), 1)
+        self.assertIn("Bara en gång", msgs[0].embed["description"])
+
+    def test_state_without_inline_ids_does_not_resend_old_inline(self):
+        old = self.inline(50, "granskare", "2026-03-01T10:30:00Z", "Gammal", 7)
+        gh = FakeGitHub(closed=[merged_pr()], inline={16: [old]})
+        state = self.base_state({"16": {"updated_at": "x", "last_review_id": 0, "last_comment_id": 0,
+                                        "phase": ""}})
+        msgs, _, state = poll(CFG, gh, state, now=NOW)
+        self.assertEqual(msgs, [])
+        self.assertEqual(state["closed"]["16"]["last_inline_id"], 50)
+
     def test_first_run_is_quiet_for_closed_prs(self):
         gh = FakeGitHub(closed=[merged_pr()], issue_comments={16: [comment(5, "kodaren", "2026-03-01T11:30:00Z")]})
         msgs, _, _ = poll(CFG, gh, {}, now=NOW)
@@ -436,6 +482,31 @@ class RunOnceTests(unittest.TestCase):
         msgs, turn, _ = step(FakeGitHub([pr(**at("bbb2222"))], reviews=reviews), state)
         self.assertEqual(turn, REVIEWER)
         self.assertEqual([m.role for m in msgs], [REVIEWER])
+
+    def test_push_and_approval_of_new_commit_between_runs_is_approved(self):
+        # Push och Approve av det nya commitet hinner ske mellan två kollar.
+        _, _, state = step(FakeGitHub([pr(**at("aaa1111"))]), EMPTY)
+        approved = dict(review(9, "APPROVED", at="2026-01-01T12:03:00Z"), commit_id="bbb2222")
+        gh = FakeGitHub([pr(**at("bbb2222"))], reviews={1: [approved]},
+                        commits={1: [commit("aaa1111", "a"), commit("bbb2222", "b")]})
+        msgs, turn, state = step(gh, state, now="2026-01-01T12:05:00Z")
+        self.assertEqual([m.role for m in msgs], [CODER])
+        self.assertIn("godkänd", msgs[0].content)
+        self.assertEqual(turn, CODER)
+        self.assertEqual(state["prs"]["1"]["phase"], bot.APPROVED)
+        msgs, turn, _ = step(gh, state, now="2026-01-01T12:06:00Z")
+        self.assertEqual(msgs, [])
+        self.assertEqual(turn, CODER)
+
+    def test_approval_of_previous_commit_then_push_between_runs_asks_for_review(self):
+        _, _, state = step(FakeGitHub([pr(**at("aaa1111"))]), EMPTY)
+        approved = dict(review(9, "APPROVED", at="2026-01-01T12:02:00Z"), commit_id="aaa1111")
+        gh = FakeGitHub([pr(**at("bbb2222"))], reviews={1: [approved]},
+                        commits={1: [commit("aaa1111", "a"), commit("bbb2222", "b")]})
+        msgs, turn, state = step(gh, state, now="2026-01-01T12:05:00Z")
+        self.assertEqual([m.role for m in msgs], [CODER, REVIEWER])
+        self.assertIn("nytt commit", msgs[1].content)
+        self.assertEqual(turn, REVIEWER)
 
     def test_force_push_shows_latest_commit(self):
         _, _, state = step(FakeGitHub([pr(**at("aaa1111"))]), EMPTY)

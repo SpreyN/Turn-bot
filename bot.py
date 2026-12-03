@@ -319,7 +319,8 @@ def closed_activity_message(cfg: Config, pr: dict, item: dict, inline: list[dict
     number, title, url = pr["number"], pr.get("title", ""), pr["html_url"]
     link = obj.get("html_url") or url
     status = "mergad" if pr.get("merged_at") else "stängd"
-    body = (obj.get("body") or "").strip()
+    # En enskild radkommentar visas med fil och rad, inte som brödtext.
+    body = "" if item["kind"] == "inline" else (obj.get("body") or "").strip()
     inline_text = format_review_comments(inline)
     if not body and not inline_text:
         return None
@@ -418,8 +419,10 @@ def pr_phase(pr: dict, reviews: list[dict], comments: list[dict] | None = None,
     return WAITING_FOR_REVIEWER if last_author > last_reviewer else WAITING_FOR_CODER
 
 
-def pr_activity(pr: dict, reviews: list[dict], comments: list[dict]) -> list[dict]:
-    """Alla inlägg i en PR (granskningar och kommentarer), botar borträknade.
+def pr_activity(pr: dict, reviews: list[dict], comments: list[dict],
+                inline: list[dict] | None = None) -> list[dict]:
+    """Alla inlägg i en PR (granskningar, kommentarer och radkommentarer),
+    botar borträknade.
 
     role säger vem som skrev: PR:ens författare är kodaren, andra granskaren.
     """
@@ -432,6 +435,10 @@ def pr_activity(pr: dict, reviews: list[dict], comments: list[dict]) -> list[dic
     for c in comments:
         if login(c) and not is_bot(c) and (c.get("body") or "").strip():
             items.append({"kind": "comment", "id": c["id"], "at": c.get("created_at") or "",
+                          "role": CODER if login(c) == author else REVIEWER, "obj": c})
+    for c in inline or []:
+        if login(c) and not is_bot(c) and (c.get("body") or "").strip():
+            items.append({"kind": "inline", "id": c["id"], "at": c.get("created_at") or "",
                           "role": CODER if login(c) == author else REVIEWER, "obj": c})
     return sorted(items, key=lambda i: i["at"])
 
@@ -479,20 +486,37 @@ def poll_closed(cfg: Config, gh, state: dict, open_numbers: set, now: str,
         if prev and prev.get("updated_at") == updated:
             new[key] = prev
             continue
-        items = pr_activity(pr, gh.reviews(pr["number"]), gh.comments(pr["number"]))
-        last_review = max((i["id"] for i in items if i["kind"] == "review"), default=0)
-        last_comment = max((i["id"] for i in items if i["kind"] == "comment"), default=0)
-        new[key] = {"updated_at": updated, "last_review_id": last_review,
-                    "last_comment_id": last_comment, "phase": closed_phase(pr, items)}
+        items = pr_activity(pr, gh.reviews(pr["number"]), gh.comments(pr["number"]),
+                            gh.pr_review_comments(pr["number"]))
+        last = {kind: max((i["id"] for i in items if i["kind"] == kind), default=0)
+                for kind in ("review", "comment", "inline")}
+        new[key] = {"updated_at": updated, "last_review_id": last["review"],
+                    "last_comment_id": last["comment"], "last_inline_id": last["inline"],
+                    "phase": closed_phase(pr, items)}
         if first_run:
             continue
-        if prev:
-            fresh = [i for i in items if i["id"] > prev.get(f"last_{i['kind']}_id", 0)]
-        else:
-            start = max(pr["closed_at"], cutoff)
-            fresh = [i for i in items if i["at"] > start]
+        start = max(pr["closed_at"], cutoff)
+
+        def is_fresh(item):
+            # Varje sorts inlägg följs med sina egna id:n. Läge sparat innan
+            # radkommentarer följdes: ta bara det som skrivits sedan förra kollen.
+            seen = f"last_{item['kind']}_id"
+            if prev and seen in prev:
+                return item["id"] > prev[seen]
+            return item["at"] > start
+
+        fresh = [i for i in items if is_fresh(i)]
+        # Radkommentarer som hör till en ny granskning skickas med den.
+        fresh_reviews = {i["id"] for i in fresh if i["kind"] == "review"}
+        fresh = [i for i in fresh
+                 if i["kind"] != "inline" or i["obj"].get("pull_request_review_id") not in fresh_reviews]
         for item in fresh:
-            inline = gh.review_comments(pr["number"], item["id"]) if item["kind"] == "review" else []
+            if item["kind"] == "review":
+                inline = gh.review_comments(pr["number"], item["id"])
+            elif item["kind"] == "inline":
+                inline = [item["obj"]]
+            else:
+                inline = []
             msg = closed_activity_message(cfg, pr, item, inline)
             if msg:
                 messages.append(msg)
@@ -534,6 +558,13 @@ def poll(cfg: Config, gh, state: dict, now: str | None = None) -> tuple[list[Mes
         old_sha = (prev or {}).get("head_sha") or ""
         pushed = bool(not first_run and old_sha and head_sha and head_sha != old_sha)
         pushed_at = now if pushed else (prev or {}).get("pushed_at") or ""
+        # Boten ser pushen först vid kollen, men har granskaren redan granskat
+        # just det här commitet var pushen före granskningen. Annars kan en
+        # push och en Approve mellan två kollar ge en onödig omgranskning.
+        on_head = [r.get("submitted_at") or "" for r in reviewer_reviews(pr, reviews)
+                   if head_sha and r.get("commit_id") == head_sha and r.get("submitted_at")]
+        if pushed_at and on_head:
+            pushed_at = min([pushed_at] + on_head)
 
         phase = pr_phase(pr, reviews, comments, gh.review_requests(number), pushed_at)
         others = reviewer_reviews(pr, reviews)
@@ -737,6 +768,10 @@ class GitHub:
 
     def comments(self, number: int) -> list[dict]:
         return self._get_all(f"/issues/{number}/comments")
+
+    def pr_review_comments(self, number: int) -> list[dict]:
+        """Alla radkommentarer i PR:en, även svar i gamla trådar."""
+        return self._get_all(f"/pulls/{number}/comments")
 
     def commits(self, number: int) -> list[dict]:
         """PR:ens commits, äldst först."""
