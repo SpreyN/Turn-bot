@@ -13,6 +13,8 @@ Varje koll jämför läget med förra kollen och:
                                       granskarens instruktioner
   PR godkänns                      -> kodarens tur: merga
   PR stängs                        -> kort meddelande, turen räknas om
+  någon skriver i en mergad/stängd
+  PR                               -> den andras tur: taggas i sin kanal
 
 Profilbilden byts till den som har turen. Spärras bytet av Discord försöker
 boten igen vid nästa koll.
@@ -27,6 +29,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import calendar
 import hashlib
 import hmac
 import json
@@ -308,6 +311,38 @@ def pushed_message(cfg: Config, pr: dict, old_sha: str, commits: list[dict]) -> 
     return Message(REVIEWER, content, embed)
 
 
+def closed_activity_message(cfg: Config, pr: dict, item: dict, inline: list[dict]) -> Message | None:
+    """Någon har skrivit i en PR som redan är mergad eller stängd."""
+    role = item["role"]
+    to = REVIEWER if role == CODER else CODER
+    obj = item["obj"]
+    number, title, url = pr["number"], pr.get("title", ""), pr["html_url"]
+    link = obj.get("html_url") or url
+    status = "mergad" if pr.get("merged_at") else "stängd"
+    body = (obj.get("body") or "").strip()
+    inline_text = format_review_comments(inline)
+    if not body and not inline_text:
+        return None
+    parts = []
+    if body:
+        parts.append(body)
+    if inline_text:
+        parts.append("**Radkommentarer**\n" + inline_text)
+    tail = f"\n\n[Öppna på GitHub]({link})"
+    description = truncate("\n\n".join(parts), EMBED_DESCRIPTION_LIMIT - len(tail)) + tail
+    embed = {
+        "title": truncate(f"PR #{number} ({status}): {title}", EMBED_TITLE_LIMIT),
+        "url": link,
+        "color": COLORS[to],
+        "description": description,
+        "footer": {"text": f"Av {login(obj) or '?'} · i {status} PR"},
+    }
+    dot = "🟠" if to == REVIEWER else "🔵"
+    content = (f"{dot} {cfg.mention(to)} din tur! {cfg.name(role)} har skrivit i PR #{number} "
+               f"som redan är {status}.")
+    return Message(to, content, embed)
+
+
 def closed_message(cfg: Config, number: int, merged: bool, turn: str) -> Message:
     verb = "mergad 🎉" if merged else "stängd"
     if turn == REVIEWER:
@@ -381,6 +416,87 @@ def pr_phase(pr: dict, reviews: list[dict], comments: list[dict] | None = None,
         if last_request <= approved_at:
             return APPROVED
     return WAITING_FOR_REVIEWER if last_author > last_reviewer else WAITING_FOR_CODER
+
+
+def pr_activity(pr: dict, reviews: list[dict], comments: list[dict]) -> list[dict]:
+    """Alla inlägg i en PR (granskningar och kommentarer), botar borträknade.
+
+    role säger vem som skrev: PR:ens författare är kodaren, andra granskaren.
+    """
+    author = login(pr)
+    items = []
+    for r in reviews:
+        if (r.get("state") or "").upper() in REVIEW_STATES and login(r) and not is_bot(r):
+            items.append({"kind": "review", "id": r["id"], "at": r.get("submitted_at") or "",
+                          "role": CODER if login(r) == author else REVIEWER, "obj": r})
+    for c in comments:
+        if login(c) and not is_bot(c) and (c.get("body") or "").strip():
+            items.append({"kind": "comment", "id": c["id"], "at": c.get("created_at") or "",
+                          "role": CODER if login(c) == author else REVIEWER, "obj": c})
+    return sorted(items, key=lambda i: i["at"])
+
+
+def closed_phase(pr: dict, items: list[dict]) -> str:
+    """Turen i en stängd PR: den som inte skrev sist efter stängningen.
+
+    Har ingen skrivit något efter stängningen påverkar PR:en inte turen."""
+    closed_at = pr.get("closed_at") or ""
+    after = [i for i in items if i["at"] > closed_at]
+    if not after:
+        return ""
+    return WAITING_FOR_REVIEWER if after[-1]["role"] == CODER else WAITING_FOR_CODER
+
+
+CLOSED_WINDOW_DAYS = 30
+
+
+def iso_minus(now: str, seconds: int) -> str:
+    t = calendar.timegm(time.strptime(now, "%Y-%m-%dT%H:%M:%SZ")) - seconds
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t))
+
+
+def poll_closed(cfg: Config, gh, state: dict, open_numbers: set, now: str,
+                first_run: bool) -> tuple[list[Message], dict]:
+    """Bevakar PR:er som är mergade eller stängda (senaste 30 dagarna).
+
+    Allt som skrivs i dem efter stängningen skickas till den andra personen.
+    Bara PR:er som ändrats sedan förra kollen hämtas, så att GitHubs gräns
+    för antal anrop räcker.
+    """
+    old = state.get("closed")
+    # Läge från före den här funktionen: plocka upp det som skrivits senaste
+    # dygnet, så att det som just missades skickas en gång.
+    cutoff = state.get("closed_checked_at") or iso_minus(now, 24 * 3600)
+    since = iso_minus(now, CLOSED_WINDOW_DAYS * 24 * 3600)
+    new: dict = {}
+    messages: list[Message] = []
+    for pr in gh.closed_prs(since):
+        key = str(pr["number"])
+        if pr["number"] in open_numbers or not pr.get("closed_at"):
+            continue
+        prev = (old or {}).get(key)
+        updated = pr.get("updated_at") or ""
+        if prev and prev.get("updated_at") == updated:
+            new[key] = prev
+            continue
+        items = pr_activity(pr, gh.reviews(pr["number"]), gh.comments(pr["number"]))
+        last_review = max((i["id"] for i in items if i["kind"] == "review"), default=0)
+        last_comment = max((i["id"] for i in items if i["kind"] == "comment"), default=0)
+        new[key] = {"updated_at": updated, "last_review_id": last_review,
+                    "last_comment_id": last_comment, "phase": closed_phase(pr, items)}
+        if first_run:
+            continue
+        if prev:
+            fresh = [i for i in items if i["id"] > prev.get(f"last_{i['kind']}_id", 0)]
+        else:
+            start = max(pr["closed_at"], cutoff)
+            fresh = [i for i in items if i["at"] > start]
+        for item in fresh:
+            inline = gh.review_comments(pr["number"], item["id"]) if item["kind"] == "review" else []
+            msg = closed_activity_message(cfg, pr, item, inline)
+            if msg:
+                messages.append(msg)
+    return messages, new
 
 
 def whose_turn(phases) -> str:
@@ -468,7 +584,9 @@ def poll(cfg: Config, gh, state: dict, now: str | None = None) -> tuple[list[Mes
                 reason = "redo för ny granskning"
                 messages.append(review_request_message(cfg, pr, reason))
 
-    turn = whose_turn(p["phase"] for p in new_prs.values())
+    closed_msgs, new_closed = poll_closed(cfg, gh, state, {int(n) for n in new_prs}, now, first_run)
+    messages += closed_msgs
+    turn = whose_turn([p["phase"] for p in new_prs.values()] + [p["phase"] for p in new_closed.values()])
 
     # Första kollen: berätta en gång om PR:er som redan väntar, så att inget
     # som öppnades innan boten startade blir liggande obemärkt.
@@ -482,7 +600,8 @@ def poll(cfg: Config, gh, state: dict, now: str | None = None) -> tuple[list[Mes
             merged = bool(gh.pull(int(number)).get("merged"))
             messages.append(closed_message(cfg, int(number), merged, turn))
 
-    new_state = {"initialized": True, "prs": new_prs, "avatar": state.get("avatar")}
+    new_state = {"initialized": True, "prs": new_prs, "closed": new_closed, "closed_checked_at": now,
+                 "avatar": state.get("avatar")}
     return messages, turn, new_state
 
 
@@ -601,6 +720,11 @@ class GitHub:
 
     def open_prs(self) -> list[dict]:
         return self._get("/pulls?state=open&per_page=100") or []
+
+    def closed_prs(self, since: str) -> list[dict]:
+        """Stängda PR:er som ändrats sedan since, senast ändrad först."""
+        items = self._get("/pulls?state=closed&sort=updated&direction=desc&per_page=50") or []
+        return [p for p in items if (p.get("updated_at") or "") >= since]
 
     def reviews(self, number: int) -> list[dict]:
         return self._get_all(f"/pulls/{number}/reviews")

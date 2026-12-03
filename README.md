@@ -18,6 +18,7 @@ inställning där.
 | Kodaren pushar ett nytt commit till en öppen PR | Granskaren | Taggar granskaren med de nya commitsen och en länk till bara det som ändrats |
 | Granskaren skickar **Approve** | Kodaren | Säger åt kodaren att merga |
 | PR mergas eller stängs | Granskaren om fler PR:er väntar, annars kodaren | Kort meddelande |
+| Någon skriver (kommentar eller granskning) i en PR som redan är mergad eller stängd | Den andra | Taggar den andra med inlägget. Gäller PR:er som ändrats de senaste 30 dagarna |
 
 Utkast ignoreras tills de är redo. Det är alltid senaste inlägget som avgör:
 skrev granskaren sist är det kodarens tur, och tvärtom. Efter en Approve
