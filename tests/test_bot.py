@@ -45,8 +45,9 @@ def review(id_, state, body="", who="granskare", at="2026-01-01T10:00:00Z"):
 
 class FakeGitHub:
     def __init__(self, prs=(), reviews=None, comments=None, merged=(), issue_comments=None, requests=None,
-                 commits=None):
+                 commits=None, closed=()):
         self.prs = list(prs)
+        self.closed = list(closed)
         self.commit_map = commits or {}
         self.request_map = requests or {}
         self.issue_comment_map = issue_comments or {}
@@ -56,6 +57,9 @@ class FakeGitHub:
 
     def open_prs(self):
         return self.prs
+
+    def closed_prs(self, since):
+        return [p for p in self.closed if p.get("updated_at", "") >= since]
 
     def reviews(self, number):
         return self.review_map.get(number, [])
@@ -313,6 +317,79 @@ class ReviewerCommentTests(unittest.TestCase):
         reviews = {1: [review(9, "APPROVED", at="2026-01-01T10:00:00Z")]}
         _, turn, _ = step(FakeGitHub([pr()], reviews=reviews, requests={1: ["2026-01-01T11:00:00Z"]}), EMPTY)
         self.assertEqual(turn, REVIEWER)
+
+
+def comment(id_, who, at, body="Hej"):
+    return {"id": id_, "user": {"login": who}, "created_at": at, "body": body,
+            "html_url": f"https://github.com/o/r/pull/16#issuecomment-{id_}"}
+
+
+def merged_pr(number=16, updated="2026-03-01T12:00:00Z"):
+    return pr(number, closed_at="2026-03-01T10:00:00Z", merged_at="2026-03-01T10:00:00Z", updated_at=updated)
+
+
+NOW = "2026-03-01T12:01:00Z"
+
+
+class ClosedPrTests(unittest.TestCase):
+    def base_state(self, closed=None):
+        state = {"initialized": True, "prs": {}, "avatar": CODER, "closed_checked_at": "2026-03-01T11:00:00Z"}
+        state["closed"] = closed if closed is not None else {}
+        return state
+
+    def test_coder_comment_on_merged_pr_tags_reviewer(self):
+        gh = FakeGitHub(closed=[merged_pr()], issue_comments={16: [comment(5, "kodaren", "2026-03-01T11:30:00Z")]})
+        msgs, turn, state = poll(CFG, gh, self.base_state(), now=NOW)
+        self.assertEqual([m.role for m in msgs], [REVIEWER])
+        self.assertIn("mergad", msgs[0].content)
+        self.assertEqual(turn, REVIEWER)
+        # Inget nytt: inget skickas igen.
+        msgs, turn, _ = poll(CFG, gh, state, now=NOW)
+        self.assertEqual(msgs, [])
+        self.assertEqual(turn, REVIEWER)
+
+    def test_reviewer_reply_on_merged_pr_tags_coder(self):
+        c1 = comment(5, "kodaren", "2026-03-01T11:30:00Z")
+        gh = FakeGitHub(closed=[merged_pr()], issue_comments={16: [c1]})
+        _, _, state = poll(CFG, gh, self.base_state(), now=NOW)
+        gh.closed = [merged_pr(updated="2026-03-01T12:05:00Z")]
+        gh.issue_comment_map = {16: [c1, comment(6, "granskare", "2026-03-01T12:04:00Z")]}
+        msgs, turn, _ = poll(CFG, gh, state, now="2026-03-01T12:06:00Z")
+        self.assertEqual([m.role for m in msgs], [CODER])
+        self.assertEqual(turn, CODER)
+
+    def test_review_on_merged_pr_is_sent_with_inline_comments(self):
+        r = review(9, "COMMENTED", "", at="2026-03-01T11:30:00Z")
+        inline = [{"path": "a.py", "line": 3, "body": "Fixa detta"}]
+        gh = FakeGitHub(closed=[merged_pr()], reviews={16: [r]}, comments={9: inline})
+        msgs, _, _ = poll(CFG, gh, self.base_state(), now=NOW)
+        self.assertEqual([m.role for m in msgs], [CODER])
+        self.assertIn("Fixa detta", msgs[0].embed["description"])
+
+    def test_comments_before_merge_are_not_resent(self):
+        gh = FakeGitHub(closed=[merged_pr()], issue_comments={16: [comment(5, "kodaren", "2026-03-01T09:00:00Z")]})
+        msgs, turn, _ = poll(CFG, gh, self.base_state(), now=NOW)
+        self.assertEqual(msgs, [])
+        self.assertEqual(turn, CODER)
+
+    def test_old_state_picks_up_last_day_once(self):
+        gh = FakeGitHub(closed=[merged_pr()], issue_comments={16: [comment(5, "kodaren", "2026-03-01T11:30:00Z")]})
+        state = {"initialized": True, "prs": {}, "avatar": CODER}
+        msgs, _, state = poll(CFG, gh, state, now=NOW)
+        self.assertEqual(len(msgs), 1)
+        msgs, _, _ = poll(CFG, gh, state, now=NOW)
+        self.assertEqual(msgs, [])
+
+    def test_unchanged_closed_pr_is_not_fetched_again(self):
+        gh = FakeGitHub(closed=[merged_pr()])
+        _, _, state = poll(CFG, gh, self.base_state(), now=NOW)
+        gh.reviews = lambda n: self.fail("hämtade igen")
+        poll(CFG, gh, state, now=NOW)
+
+    def test_first_run_is_quiet_for_closed_prs(self):
+        gh = FakeGitHub(closed=[merged_pr()], issue_comments={16: [comment(5, "kodaren", "2026-03-01T11:30:00Z")]})
+        msgs, _, _ = poll(CFG, gh, {}, now=NOW)
+        self.assertEqual(msgs, [])
 
 
 class RunOnceTests(unittest.TestCase):
