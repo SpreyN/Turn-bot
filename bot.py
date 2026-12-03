@@ -15,6 +15,10 @@ Varje koll jämför läget med förra kollen och:
   PR stängs                        -> kort meddelande, turen räknas om
   någon skriver i en mergad/stängd
   PR                               -> den andras tur: taggas i sin kanal
+  kodaren eller granskaren
+  reagerar med ✅ på ett meddelande
+  i någon av kanalerna             -> den andras tur, tills nästa sak
+                                      händer på GitHub
 
 Profilbilden byts till den som har turen. Spärras bytet av Discord försöker
 boten igen vid nästa koll.
@@ -37,6 +41,7 @@ import os
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
@@ -637,6 +642,117 @@ def poll(cfg: Config, gh, state: dict, now: str | None = None) -> tuple[list[Mes
 
 
 # --------------------------------------------------------------------------
+# Lämna över turen med ✅ i Discord
+# --------------------------------------------------------------------------
+# Allt händer inte på GitHub. Reagerar kodaren eller granskaren med ✅ på
+# ett meddelande (vilket som helst, inte bara botens) i någon av de två
+# kanalerna går turen över till den andra, som taggas precis som vid en
+# GitHub-händelse. Turen gäller tills nästa sak händer på GitHub.
+
+CHECK_MARK = "✅"
+REACTION_WINDOW = 50  # så många av de senaste meddelandena per kanal kollas
+HANDLED = -1  # meddelandet har redan lämnat över turen en gång
+
+
+def other(role: str) -> str:
+    return REVIEWER if role == CODER else CODER
+
+
+def role_of(cfg: Config, user_id) -> str | None:
+    for role, person in cfg.people.items():
+        if person.discord_id == str(user_id):
+            return role
+    return None
+
+
+def check_mark_count(msg: dict) -> int:
+    """Antal ✅ på meddelandet från andra än boten själv."""
+    for r in msg.get("reactions") or []:
+        emoji = r.get("emoji") or {}
+        if emoji.get("name") == CHECK_MARK and not emoji.get("id"):
+            return int(r.get("count") or 0) - (1 if r.get("me") else 0)
+    return 0
+
+
+def scan_channel(cfg: Config, msgs: list[dict], prev: dict | None, reactors) -> tuple[list, dict]:
+    """Letar efter nya ✅ från kodaren eller granskaren.
+
+    prev: vad som sågs förra gången (meddelande-id -> antal ✅, eller HANDLED).
+    None betyder att kanalen inte kollats förut: då räknas alla ✅ som gamla.
+    reactors(msg) ger användarna som reagerat med ✅.
+    Returnerar ([(roll som reagerade, meddelande)], nytt sett-läge).
+    """
+    seen: dict = {}
+    found = []
+    for msg in sorted(msgs, key=lambda m: int(m["id"])):
+        mid = str(msg["id"])
+        count = check_mark_count(msg)
+        old = (prev or {}).get(mid)
+        if old == HANDLED or (prev is None and count > 0):
+            seen[mid] = HANDLED
+            continue
+        if count <= 0:
+            continue
+        if old == count:
+            seen[mid] = count
+            continue
+        roles = {role_of(cfg, u.get("id")) for u in reactors(msg) if not u.get("bot")} - {None}
+        if len(roles) == 1:
+            found.append((roles.pop(), msg))
+            seen[mid] = HANDLED
+        elif roles:
+            # Båda har reagerat sedan förra kollen: oklart vem som var först.
+            seen[mid] = HANDLED
+        else:
+            seen[mid] = count
+    return found, seen
+
+
+def handover_message(cfg: Config, from_role: str, msg: dict, link: str) -> Message:
+    to = other(from_role)
+    parts = []
+    text = (msg.get("content") or "").strip()
+    if text:
+        parts.append("> " + truncate(text, 600).replace("\n", "\n> "))
+    if link:
+        parts.append(f"[Gå till meddelandet]({link})")
+    parts.append(f"Reagera med {CHECK_MARK} på ett meddelande i någon av kanalerna för att lämna "
+                 f"tillbaka turen till {cfg.name(from_role)}.")
+    embed = {
+        "title": "Turen lämnades över",
+        "color": COLORS[to],
+        "description": truncate("\n\n".join(parts), EMBED_DESCRIPTION_LIMIT),
+        "footer": {"text": f"{CHECK_MARK} av {cfg.name(from_role)}"},
+    }
+    if link:
+        embed["url"] = link
+    dot = "🟠" if to == REVIEWER else "🔵"
+    content = f"{dot} {cfg.mention(to)} din tur! {cfg.name(from_role)} lämnade över turen med {CHECK_MARK}."
+    return Message(to, content, embed)
+
+
+def check_reactions(cfg: Config, discord, old: dict | None) -> tuple[list, dict]:
+    """Kollar båda kanalerna. Returnerar ([(roll, meddelande, kanal)], nytt läge).
+
+    Går det inte att läsa en kanal behålls dess gamla läge till nästa koll."""
+    old = old or {}
+    new: dict = {}
+    found = []
+    for channel in sorted({p.channel_id for p in cfg.people.values()}):
+        try:
+            msgs = discord.recent_messages(channel)
+            hits, new[channel] = scan_channel(cfg, msgs, old.get(channel), lambda m: discord.check_reactors(channel, m["id"]))
+        except HttpError as err:
+            print(f"Kunde inte läsa reaktioner: {err}.", file=sys.stderr)
+            if channel in old:
+                new[channel] = old[channel]
+            continue
+        found += [(role, msg, channel) for role, msg in hits]
+    found.sort(key=lambda f: int(f[1]["id"]))
+    return found, new
+
+
+# --------------------------------------------------------------------------
 # Krypterat läge
 # --------------------------------------------------------------------------
 # Läget innehåller PR-nummer och vems tur det är. Det krypteras med en nyckel
@@ -793,6 +909,7 @@ class Discord:
     def __init__(self, cfg: Config):
         self.cfg = cfg
         self.headers = {"Authorization": f"Bot {cfg.discord_token}"}
+        self._guilds: dict = {}
 
     def send(self, person: Person, content: str, embed: dict | None):
         payload = {"content": content, "allowed_mentions": {"parse": [], "users": [person.discord_id]}}
@@ -802,6 +919,38 @@ class Discord:
             print(f"[dry run] meddelande:\n{json.dumps(payload, ensure_ascii=False, indent=2)}")
             return
         http("Discord", "POST", f"{DISCORD_API}/channels/{person.channel_id}/messages", self.headers, payload)
+
+    def recent_messages(self, channel_id: str) -> list[dict]:
+        if self.cfg.dry_run and not self.cfg.discord_token:
+            return []
+        return http("Discord", "GET", f"{DISCORD_API}/channels/{channel_id}/messages?limit={REACTION_WINDOW}",
+                    self.headers) or []
+
+    def check_reactors(self, channel_id: str, message_id: str) -> list[dict]:
+        emoji = urllib.parse.quote(CHECK_MARK)
+        return http("Discord", "GET", f"{DISCORD_API}/channels/{channel_id}/messages/{message_id}"
+                    f"/reactions/{emoji}?limit=100", self.headers) or []
+
+    def message_link(self, channel_id: str, message_id: str) -> str:
+        if channel_id not in self._guilds:
+            try:
+                info = http("Discord", "GET", f"{DISCORD_API}/channels/{channel_id}", self.headers) or {}
+                self._guilds[channel_id] = info.get("guild_id") or "@me"
+            except HttpError:
+                return ""
+        return f"https://discord.com/channels/{self._guilds[channel_id]}/{channel_id}/{message_id}"
+
+    def acknowledge(self, channel_id: str, message_id: str) -> None:
+        """Visar på meddelandet att turen har lämnats över (🔁). Kräver Add
+        Reactions; går det inte gör det inget."""
+        if self.cfg.dry_run:
+            return
+        emoji = urllib.parse.quote("🔁")
+        try:
+            http("Discord", "PUT", f"{DISCORD_API}/channels/{channel_id}/messages/{message_id}"
+                 f"/reactions/{emoji}/@me", self.headers)
+        except HttpError:
+            pass
 
     def set_avatar_like(self, person: Person) -> None:
         if self.cfg.dry_run:
@@ -825,9 +974,24 @@ class Discord:
 # Inga namn, PR-nummer, id:n eller turordning skrivs ut.
 
 def run_once(cfg: Config, gh, discord, state: dict) -> dict:
-    messages, turn, new_state = poll(cfg, gh, state)
+    messages, github_turn, new_state = poll(cfg, gh, state)
+    handovers, new_state["reactions"] = check_reactions(cfg, discord, state.get("reactions"))
+
+    # En överlämning med ✅ gäller tills något nytt händer på GitHub.
+    manual = state.get("manual")
+    if manual and (messages or manual.get("github_turn") != github_turn):
+        manual = None
+    for role, msg, channel in handovers:
+        link = discord.message_link(channel, msg["id"])
+        messages.append(handover_message(cfg, role, msg, link))
+        manual = {"turn": other(role), "github_turn": github_turn}
+    new_state["manual"] = manual
+    turn = manual["turn"] if manual else github_turn
+
     for msg in messages:
         discord.send(cfg.people[msg.role], msg.content, msg.embed)
+    for _, msg, channel in handovers:
+        discord.acknowledge(channel, msg["id"])
 
     if new_state.get("avatar") != turn:
         try:
