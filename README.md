@@ -19,6 +19,20 @@ inställning där.
 | Granskaren skickar **Approve** | Kodaren | Säger åt kodaren att merga |
 | PR mergas eller stängs | Granskaren om fler PR:er väntar, annars kodaren | Kort meddelande |
 | Någon skriver (kommentar, granskning eller svar i en radkommentartråd) i en PR som redan är mergad eller stängd | Den andra | Taggar den andra med inlägget. Gäller PR:er som ändrats de senaste 30 dagarna |
+| Kodaren eller granskaren reagerar med ✅ på ett meddelande i någon av de två kanalerna | Den andra | Taggar den andra med en länk till meddelandet och sätter 🔁 på det |
+
+### Lämna över turen med ✅
+
+Allt händer inte på GitHub. Reagera med ✅ på ett meddelande (vilket som
+helst, inte bara botens) i någon av de två kanalerna, så går turen till den
+andra. Det är den som reagerar som lämnar ifrån sig turen.
+
+- Varje meddelande kan lämna över turen en gång.
+- Bara de 50 senaste meddelandena i varje kanal kollas.
+- Andras och botars reaktioner räknas inte. Reagerar båda på samma
+  meddelande mellan två kollar händer ingenting.
+- ✅ som fanns innan funktionen startade räknas inte.
+- Turen gäller tills nästa sak händer på GitHub, då tar PR:erna över igen.
 
 Utkast ignoreras tills de är redo. Det är alltid senaste inlägget som avgör:
 skrev granskaren sist är det kodarens tur, och tvärtom. Efter en Approve
@@ -55,8 +69,8 @@ New repository secret*:
 }
 ```
 
-Boten behöver *View Channel*, *Send Messages* och *Embed Links* i båda
-kanalerna. Starta sedan med *Actions > Vems tur > Run workflow*.
+Boten behöver *View Channel*, *Send Messages*, *Embed Links* och *Read
+Message History* i båda kanalerna, och gärna *Add Reactions* (för 🔁). Starta sedan med *Actions > Vems tur > Run workflow*.
 
 Valfria Actions-variabler: `POLL_INTERVAL` (sekunder mellan kollar,
 standard 60) och `LOOP_SECONDS` (hur länge en körning håller på, standard

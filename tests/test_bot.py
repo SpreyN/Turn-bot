@@ -85,10 +85,30 @@ class FakeGitHub:
 
 
 class FakeDiscord:
-    def __init__(self, avatar_errors=()):
+    def __init__(self, avatar_errors=(), channels=None, reactors=None):
         self.sent = []
         self.avatars = []
         self.avatar_errors = list(avatar_errors)
+        self.channels = channels or {}  # kanal -> meddelanden, eller ett fel
+        self.reactor_map = reactors or {}  # meddelande-id -> användare
+        self.reactor_calls = 0
+        self.acks = []
+
+    def recent_messages(self, channel_id):
+        msgs = self.channels.get(channel_id, [])
+        if isinstance(msgs, Exception):
+            raise msgs
+        return msgs
+
+    def check_reactors(self, channel_id, message_id):
+        self.reactor_calls += 1
+        return self.reactor_map.get(message_id, [])
+
+    def message_link(self, channel_id, message_id):
+        return f"https://discord.com/channels/9/{channel_id}/{message_id}"
+
+    def acknowledge(self, channel_id, message_id):
+        self.acks.append(message_id)
 
     def send(self, person, content, embed):
         self.sent.append((person.channel_id, content, embed, [person.discord_id]))
@@ -550,6 +570,92 @@ class RunOnceTests(unittest.TestCase):
         state = run_once(CFG, FakeGitHub([]), discord, state)
         self.assertEqual(state["avatar"], CODER)
         self.assertEqual(discord.avatars, [CODER_ID])
+
+
+def dmsg(id_, checks=0, me=False, content=""):
+    """Ett Discord-meddelande med checks st ✅ (påhittat)."""
+    reactions = [{"count": checks, "me": me, "emoji": {"id": None, "name": "✅"}}] if checks else []
+    return {"id": id_, "content": content, "reactions": reactions}
+
+
+def user(id_, is_bot=False):
+    return {"id": id_, "bot": is_bot}
+
+
+class HandoverTests(unittest.TestCase):
+    """✅ på ett meddelande i Discord lämnar över turen."""
+
+    def setUp(self):
+        # Kollat en gång förut: inga ✅ fanns då.
+        self.state = {**EMPTY, "avatar": CODER, "reactions": {"1001": {}, "1002": {}}}
+
+    def run_with(self, discord, gh=None, state=None):
+        return run_once(CFG, gh or FakeGitHub([]), discord, state or self.state)
+
+    def test_coder_check_mark_hands_turn_to_reviewer(self):
+        discord = FakeDiscord(channels={"1001": [dmsg("50", 1, content="Fixat det vi pratade om")]},
+                              reactors={"50": [user(CODER_ID)]})
+        state = self.run_with(discord)
+        channel, content, embed, users = discord.sent[0]
+        self.assertEqual((channel, users), ("1002", [REVIEWER_ID]))
+        self.assertIn("Kodaren lämnade över turen", content)
+        self.assertIn("Fixat det vi pratade om", embed["description"])
+        self.assertIn("/1001/50", embed["url"])
+        self.assertEqual(discord.avatars, [REVIEWER_ID])
+        self.assertEqual(state["avatar"], REVIEWER)
+        self.assertEqual(discord.acks, ["50"])
+
+    def test_works_on_any_message_in_either_channel(self):
+        # Granskaren reagerar på ett meddelande i kodarens kanal.
+        discord = FakeDiscord(channels={"1001": [dmsg("60", 1)]}, reactors={"60": [user(REVIEWER_ID)]})
+        state = self.run_with(discord, state={**self.state, "avatar": REVIEWER})
+        self.assertEqual(discord.sent[0][0], "1001")
+        self.assertEqual(state["avatar"], CODER)
+
+    def test_same_message_hands_over_only_once(self):
+        discord = FakeDiscord(channels={"1001": [dmsg("50", 1)]}, reactors={"50": [user(CODER_ID)]})
+        state = self.run_with(discord)
+        discord.channels["1001"] = [dmsg("50", 2, me=True)]
+        discord.reactor_map["50"] = [user(CODER_ID), user(REVIEWER_ID)]
+        self.run_with(discord, state=state)
+        self.assertEqual(len(discord.sent), 1)
+
+    def test_bot_and_strangers_do_not_count(self):
+        discord = FakeDiscord(channels={"1001": [dmsg("50", 2)]},
+                              reactors={"50": [user("999", is_bot=True), user("333")]})
+        state = self.run_with(discord)
+        self.assertEqual(discord.sent, [])
+        self.assertEqual(state["avatar"], CODER)
+        # Oförändrat antal: reaktionerna hämtas inte igen.
+        self.run_with(discord, state=state)
+        self.assertEqual(discord.reactor_calls, 1)
+
+    def test_old_check_marks_are_ignored_first_time(self):
+        discord = FakeDiscord(channels={"1001": [dmsg("50", 1)]}, reactors={"50": [user(CODER_ID)]})
+        state = self.run_with(discord, state={**EMPTY, "avatar": CODER})
+        self.assertEqual(discord.sent, [])
+        self.run_with(discord, state=state)
+        self.assertEqual(discord.sent, [])
+
+    def test_turn_stays_until_something_happens_on_github(self):
+        discord = FakeDiscord(channels={"1001": [dmsg("50", 1)]}, reactors={"50": [user(CODER_ID)]})
+        state = self.run_with(discord)
+        state = self.run_with(discord, state=state)
+        self.assertEqual(state["avatar"], REVIEWER)
+        # Ny PR -> GitHub tar över igen (här också granskarens tur).
+        gh = FakeGitHub([pr()])
+        state = self.run_with(discord, gh=gh, state=state)
+        self.assertIsNone(state["manual"])
+        # Granskaren skickar Request changes -> kodarens tur.
+        gh.review_map = {1: [review(5, "CHANGES_REQUESTED", "Fixa X")]}
+        state = self.run_with(discord, gh=gh, state=state)
+        self.assertEqual(state["avatar"], CODER)
+
+    def test_unreadable_channel_does_not_stop_github(self):
+        discord = FakeDiscord(channels={"1001": HttpError("Discord", 403)})
+        state = self.run_with(discord, gh=FakeGitHub([pr()]))
+        self.assertEqual(state["avatar"], REVIEWER)
+        self.assertEqual(state["reactions"]["1001"], {})
 
 
 class ConfigTests(unittest.TestCase):
