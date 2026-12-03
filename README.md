@@ -15,10 +15,10 @@ inställning där.
 | Ny PR, eller ett utkast markeras "Ready for review" | Granskaren | Taggar granskaren med länk och instruktioner |
 | Granskaren skickar en granskning eller skriver en kommentar på PR:en | Kodaren | Taggar kodaren med granskningen eller kommentaren |
 | Kodaren kommenterar på PR:en (eller klickar **Re-request review**) efter sina fixar | Granskaren | Taggar granskaren igen |
-| Kodaren pushar ett nytt commit till en öppen PR | Granskaren | Taggar granskaren med de nya commitsen och en länk till bara det som ändrats |
+| Kodaren pushar ett nytt commit till en öppen PR | Granskaren | Taggar granskaren med de nya commitsen och en länk till bara det som ändrats. Har granskaren redan granskat just det commitet räknas granskningen |
 | Granskaren skickar **Approve** | Kodaren | Säger åt kodaren att merga |
 | PR mergas eller stängs | Granskaren om fler PR:er väntar, annars kodaren | Kort meddelande |
-| Någon skriver (kommentar eller granskning) i en PR som redan är mergad eller stängd | Den andra | Taggar den andra med inlägget. Gäller PR:er som ändrats de senaste 30 dagarna |
+| Någon skriver (kommentar, granskning eller svar i en radkommentartråd) i en PR som redan är mergad eller stängd | Den andra | Taggar den andra med inlägget. Gäller PR:er som ändrats de senaste 30 dagarna |
 
 Utkast ignoreras tills de är redo. Det är alltid senaste inlägget som avgör:
 skrev granskaren sist är det kodarens tur, och tvärtom. Efter en Approve
